@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useProducts } from '../hooks/useProducts';
 import { useOrders } from '../hooks/useOrders';
 import { formatNaira, formatDate } from '../lib/utils';
+import { computeRevenueMetrics } from '../lib/orders';
 import { OrderStatusBadge } from '../components/orders/OrderStatusBadge';
 import { OrderDetailModal } from '../components/orders/OrderDetailModal';
 import { ProductFormModal } from '../components/products/ProductFormModal';
@@ -34,20 +35,7 @@ export const DashboardOverviewPage: React.FC = () => {
   // Compute stats
   const stats = useMemo(() => {
     const totalProducts = products.length;
-    const totalOrders = orders.length;
-
-    const pendingOrders = orders.filter(
-      (o) => (o.status || '').toLowerCase() === 'pending'
-    ).length;
-
-    const paidOrdersList = orders.filter(
-      (o) => (o.status || '').toLowerCase() === 'paid'
-    );
-
-    const totalRevenue = paidOrdersList.reduce(
-      (sum, o) => sum + (Number(o.total_amount) || 0),
-      0
-    );
+    const metrics = computeRevenueMetrics(orders);
 
     const recentOrders = [...orders]
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
@@ -55,10 +43,10 @@ export const DashboardOverviewPage: React.FC = () => {
 
     return {
       totalProducts,
-      totalOrders,
-      pendingOrders,
-      paidOrdersCount: paidOrdersList.length,
-      totalRevenue,
+      totalOrders: metrics.totalOrders,
+      pendingOrders: metrics.pendingOrders,
+      paidOrdersCount: metrics.recognizedOrderCount,
+      totalRevenue: metrics.totalRevenue,
       recentOrders,
     };
   }, [products, orders]);
@@ -156,7 +144,7 @@ export const DashboardOverviewPage: React.FC = () => {
             <StatCard
               title="Total Revenue"
               value={formatNaira(stats.totalRevenue)}
-              subtitle="Sum of completed paid orders"
+              subtitle="Paid, processing, shipped & delivered"
               icon={<Banknote className="w-6 h-6" />}
               iconBg="bg-emerald-500/15"
               iconColor="text-emerald-400"

@@ -15,6 +15,7 @@ import { supabase } from './supabase';
 import { PendingShoppingAction } from './auth/types';
 import { getCheckoutAuthDecision } from './auth/shopAuth';
 import { validateEmail, validatePassword, validateFullName, formatAuthErrorMessage } from './auth/validation';
+import { validatePaystackPublicKey, buildCreateOrderPayload, CreateOrderResponse } from './orders/checkout';
 
 export const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
@@ -2230,43 +2231,10 @@ const CheckoutModal = ({
         return;
       }
 
-      // ── 2. Generate reference ─────────────────────────────────────
-      const randomHex = Math.random().toString(16).slice(2, 10).toUpperCase();
-      const reference = `VIZID-${Date.now()}-${randomHex}`;
-
-      // ── 3. Create pending order row ───────────────────────────────
-      const orderItems = items.map((i) => ({
-        id: i.id,
-        name: i.name,
-        category: i.category,
-        price: i.priceNaira,
-        qty: i.qty,
-        img: i.img,
-      }));
-
-      const { error: insertError } = await supabase.from('orders').insert({
-        user_id: session.user.id,
-        items: orderItems,
-        total_amount: total,
-        delivery_address: deliveryAddress.trim(),
-        phone_number: phoneNumber.trim(),
-        status: 'pending',
-        paystack_reference: reference,
-      });
-
-      if (insertError) {
-        setErrorMessage(`Failed to create order: ${insertError.message}`);
-        setIsSubmitting(false);
-        return;
-      }
-
-      // ── 4. Open Paystack inline popup ─────────────────────────────
-      const paystackPublicKey = import.meta.env.VITE_PAYSTACK_PUBLIC_KEY;
-
-      if (!paystackPublicKey || paystackPublicKey === 'pk_test_PLACEHOLDER') {
-        setErrorMessage(
-          'Paystack public key not configured. Add VITE_PAYSTACK_PUBLIC_KEY to your environment and rebuild.'
-        );
+      // ── 2. Validate Paystack configuration before creating order ──
+      const paystackConfig = validatePaystackPublicKey(import.meta.env.VITE_PAYSTACK_PUBLIC_KEY);
+      if (!paystackConfig.configured) {
+        setErrorMessage('error' in paystackConfig ? paystackConfig.error : 'Online payments are temporarily unavailable.');
         setIsSubmitting(false);
         return;
       }
@@ -2277,16 +2245,49 @@ const CheckoutModal = ({
         return;
       }
 
+      // ── 3. Create authoritative pending order server-side ─────────
+      const createRes = await fetch(
+        `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/create-order`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.access_token}`,
+            apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+          },
+          body: JSON.stringify(
+            buildCreateOrderPayload({
+              items,
+              deliveryAddress,
+              phoneNumber,
+            })
+          ),
+        }
+      );
+
+      const orderData = (await createRes.json().catch(() => ({}))) as Partial<CreateOrderResponse> & {
+        error?: string;
+      };
+
+      if (!createRes.ok || !orderData.reference || !orderData.amount_kobo) {
+        setErrorMessage(orderData.error || 'Failed to create order. Please try again.');
+        setIsSubmitting(false);
+        return;
+      }
+
+      // ── 4. Open Paystack inline popup with server-authorized total ─
       setCheckoutStep('processing');
 
       const handler = window.PaystackPop.setup({
-        key: paystackPublicKey,
+        key: paystackConfig.publicKey,
         email: session.user.email!,
-        // Paystack expects amount in kobo (Naira × 100)
-        amount: Math.round(total * 100),
-        currency: 'NGN',
-        ref: reference,
-        metadata: { order_reference: reference },
+        amount: orderData.amount_kobo,
+        currency: orderData.currency || 'NGN',
+        ref: orderData.reference,
+        metadata: {
+          order_id: orderData.order_id,
+          order_reference: orderData.reference,
+        },
 
         onClose: () => {
           // User closed popup without paying
@@ -2559,23 +2560,223 @@ const AuthPage = ({
   targetPage = 'shop',
   session,
   onLogout,
+  isPasswordRecovery = false,
+  onRecoveryComplete,
 }: {
   headingFont: React.CSSProperties;
   setCurrentPage: (page: string) => void;
   targetPage?: string;
   session?: any;
   onLogout?: () => void;
+  isPasswordRecovery?: boolean;
+  onRecoveryComplete?: () => void;
 }) => {
   const [mode, setMode] = useState<'signup' | 'signin' | 'forgot_password'>('signin');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [recoveryCompleted, setRecoveryCompleted] = useState(false);
   const [isDuplicate, setIsDuplicate] = useState(false);
-  const [touched, setTouched] = useState({ fullName: false, email: false, password: false });
+  const [touched, setTouched] = useState({ fullName: false, email: false, password: false, confirmPassword: false });
+
+  // Dedicated password recovery flow (takes precedence over active recovery session)
+  if (isPasswordRecovery) {
+    const newPasswordValidation = validatePassword(password);
+    const passwordsMatch = password.length > 0 && password === confirmPassword;
+
+    const handleUpdatePassword = async (e: React.FormEvent) => {
+      e.preventDefault();
+      setErrorMsg(null);
+      setSuccessMsg(null);
+      setTouched((prev) => ({ ...prev, password: true, confirmPassword: true }));
+
+      if (!newPasswordValidation.valid) {
+        setErrorMsg(newPasswordValidation.error || 'Please enter a stronger password.');
+        return;
+      }
+      if (!passwordsMatch) {
+        setErrorMsg('Passwords do not match. Please re-enter your new password.');
+        return;
+      }
+
+      setIsLoading(true);
+      try {
+        const { error } = await supabase.auth.updateUser({ password });
+        if (error) {
+          const formatted = formatAuthErrorMessage(error);
+          setErrorMsg(formatted.message);
+          return;
+        }
+        setPassword('');
+        setConfirmPassword('');
+        setRecoveryCompleted(true);
+        setSuccessMsg('Your password has been updated successfully.');
+      } catch (err: any) {
+        const formatted = formatAuthErrorMessage(err);
+        setErrorMsg(formatted.message);
+      } finally {
+        setIsLoading(false);
+      }
+    };
+
+    return (
+      <div className="w-full bg-[#FAF9F7] min-h-[85vh] flex items-center justify-center py-16 px-4">
+        <div className="max-w-md w-full bg-white border border-stone-200 shadow-xl p-8 sm:p-10 relative">
+          <div className="text-center mb-8">
+            <p className="text-[10px] tracking-[0.25em] uppercase font-bold text-[#8B6F47] mb-2">
+              Vizid Account Recovery
+            </p>
+            <h1 style={headingFont} className="text-3xl sm:text-4xl text-[#2C2C2C] font-light">
+              Set New Password
+            </h1>
+            <p className="text-xs text-stone-500 mt-2 leading-relaxed">
+              Choose a strong new password for your Vizid account.
+            </p>
+          </div>
+
+          {errorMsg && (
+            <div className="mb-6 p-3.5 bg-rose-50 border border-rose-200 text-rose-800 text-xs rounded-sm flex items-start gap-2">
+              <AlertCircle size={15} className="shrink-0 mt-0.5" />
+              <p>{errorMsg}</p>
+            </div>
+          )}
+
+          {recoveryCompleted && successMsg ? (
+            <div className="py-6 px-4 bg-emerald-50 border border-emerald-200 rounded-sm text-center space-y-4">
+              <div className="w-12 h-12 bg-emerald-100 text-emerald-800 rounded-full flex items-center justify-center mx-auto">
+                <CheckCircle size={24} />
+              </div>
+              <p className="text-emerald-900 text-xs sm:text-sm font-medium leading-relaxed">
+                {successMsg}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  onRecoveryComplete?.();
+                  setCurrentPage(targetPage);
+                }}
+                className="w-full bg-[#2C2C2C] text-white text-[11px] uppercase tracking-[0.2em] py-3.5 font-semibold hover:bg-[#8B6F47] transition-colors shadow-md"
+              >
+                Continue to Shop
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleUpdatePassword} className="space-y-4">
+              <div>
+                <label className="block text-[10px] uppercase tracking-[0.15em] text-stone-600 font-semibold mb-1.5">
+                  New Password
+                </label>
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    onBlur={() => setTouched((p) => ({ ...p, password: true }))}
+                    placeholder="••••••••"
+                    className="w-full bg-[#FAF9F7] border border-stone-300 px-4 py-3 pr-10 text-xs text-stone-900 placeholder-stone-400 focus:outline-none focus:border-[#8B6F47] transition-colors"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+
+                {password.length > 0 && (
+                  <div className="mt-2 space-y-1.5">
+                    <div className="flex items-center gap-1.5 h-1 w-full bg-stone-200 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          newPasswordValidation.score === 'weak'
+                            ? 'w-1/3 bg-rose-500'
+                            : newPasswordValidation.score === 'medium'
+                            ? 'w-2/3 bg-amber-500'
+                            : 'w-full bg-emerald-500'
+                        }`}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-stone-500">
+                      <span>
+                        Strength:{' '}
+                        <strong
+                          className={
+                            newPasswordValidation.score === 'weak'
+                              ? 'text-rose-600'
+                              : newPasswordValidation.score === 'medium'
+                              ? 'text-amber-600'
+                              : 'text-emerald-600'
+                          }
+                        >
+                          {newPasswordValidation.score.toUpperCase()}
+                        </strong>
+                      </span>
+                      <span className="text-[9px] text-stone-400">8+ chars, letters &amp; numbers</span>
+                    </div>
+                  </div>
+                )}
+                {touched.password && !newPasswordValidation.valid && (
+                  <p className="text-[10px] text-rose-600 mt-1">{newPasswordValidation.error}</p>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[10px] uppercase tracking-[0.15em] text-stone-600 font-semibold mb-1.5">
+                  Confirm New Password
+                </label>
+                <div className="relative">
+                  <input
+                    type={showConfirmPassword ? 'text' : 'password'}
+                    required
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    onBlur={() => setTouched((p) => ({ ...p, confirmPassword: true }))}
+                    placeholder="••••••••"
+                    className="w-full bg-[#FAF9F7] border border-stone-300 px-4 py-3 pr-10 text-xs text-stone-900 placeholder-stone-400 focus:outline-none focus:border-[#8B6F47] transition-colors"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700"
+                    aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                  >
+                    {showConfirmPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+                {touched.confirmPassword && confirmPassword.length > 0 && !passwordsMatch && (
+                  <p className="text-[10px] text-rose-600 mt-1">Passwords do not match.</p>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={isLoading}
+                className="w-full mt-2 bg-[#2C2C2C] text-white text-[11px] uppercase tracking-[0.2em] py-3.5 font-semibold hover:bg-[#8B6F47] transition-colors shadow-md disabled:opacity-60 flex items-center justify-center gap-2"
+              >
+                {isLoading ? (
+                  <>
+                    <span className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    <span>Updating Password...</span>
+                  </>
+                ) : (
+                  'Update Password'
+                )}
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   // If user is already authenticated, show their Account details
   if (session) {
@@ -2652,7 +2853,7 @@ const AuthPage = ({
       setIsLoading(true);
       try {
         const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
-          redirectTo: window.location.origin,
+          redirectTo: `${window.location.origin}/auth`,
         });
         if (error) {
           const formatted = formatAuthErrorMessage(error);
@@ -3399,7 +3600,18 @@ export default function App() {
   const [selectedReadCategory, setSelectedReadCategory] = useState<string>('all');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [session, setSession] = useState<any>(null);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const hash = window.location.hash || '';
+    const search = window.location.search || '';
+    return hash.includes('type=recovery') || search.includes('type=recovery');
+  });
+  const isRecoveryRef = useRef(isPasswordRecovery);
   const lenisRef = useRef<any>(null);
+
+  useEffect(() => {
+    isRecoveryRef.current = isPasswordRecovery;
+  }, [isPasswordRecovery]);
 
   useEffect(() => {
     // 1. Sync title & meta
@@ -3422,9 +3634,12 @@ export default function App() {
     const canonicalEl = document.querySelector('link[rel="canonical"]');
     if (canonicalEl) canonicalEl.setAttribute('href', targetUrl);
 
-    // 2. Sync browser URL path without page reload
+    // 2. Sync browser URL path without page reload (preserve recovery hash/query until handled)
+    const hasRecoveryParams =
+      window.location.hash.includes('type=recovery') ||
+      window.location.search.includes('type=recovery');
     const targetPath = currentPage === 'home' ? '/' : `/${currentPage}`;
-    if (window.location.pathname !== targetPath) {
+    if (!hasRecoveryParams && window.location.pathname !== targetPath) {
       window.history.pushState({ page: currentPage }, '', targetPath);
     }
   }, [currentPage]);
@@ -3440,16 +3655,31 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (isRecoveryRef.current) {
+      setCurrentPage('auth');
+    }
+
     supabase.auth.getSession().then(({ data: { session } }) => {
       setSession(session);
-      if (session && (currentPage === 'auth' || currentPage === 'signup')) {
+      if (session && !isRecoveryRef.current && (currentPage === 'auth' || currentPage === 'signup')) {
         setCurrentPage('shop');
       }
     });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       setSession(session);
-      if (event === 'SIGNED_IN' && session) {
+      if (event === 'PASSWORD_RECOVERY') {
+        isRecoveryRef.current = true;
+        setIsPasswordRecovery(true);
+        setCurrentPage('auth');
+        return;
+      }
+      if (event === 'SIGNED_OUT') {
+        isRecoveryRef.current = false;
+        setIsPasswordRecovery(false);
+        return;
+      }
+      if (event === 'SIGNED_IN' && session && !isRecoveryRef.current) {
         setCurrentPage((prevPage) => {
           if (prevPage === 'auth' || prevPage === 'signup') {
             return 'shop';
@@ -3581,6 +3811,14 @@ export default function App() {
             setCurrentPage={setCurrentPage}
             session={session}
             onLogout={handleLogout}
+            isPasswordRecovery={isPasswordRecovery}
+            onRecoveryComplete={() => {
+              isRecoveryRef.current = false;
+              setIsPasswordRecovery(false);
+              if (window.location.hash.includes('type=recovery') || window.location.search.includes('type=recovery')) {
+                window.history.replaceState(null, '', '/auth');
+              }
+            }}
           />
         );
       case 'home':

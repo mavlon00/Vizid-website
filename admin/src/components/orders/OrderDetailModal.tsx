@@ -2,6 +2,12 @@ import React, { useState } from 'react';
 import { Modal } from '../common/Modal';
 import { Order, OrderStatus } from '../../types';
 import { formatNaira, formatDate } from '../../lib/utils';
+import {
+  normalizeOrderItem,
+  getOrderItemLineTotal,
+  getPaymentStatus,
+  getFulfillmentStatus,
+} from '../../lib/orders';
 import { OrderStatusBadge } from './OrderStatusBadge';
 import {
   Package,
@@ -128,6 +134,18 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                   {formatNaira(order.total_amount)}
                 </span>
               </div>
+              <div className="flex items-center justify-between">
+                <span className="text-stone-400">Payment:</span>
+                <span className="capitalize font-semibold text-stone-200">
+                  {getPaymentStatus(order.status)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-stone-400">Fulfillment:</span>
+                <span className="capitalize font-semibold text-stone-200">
+                  {getFulfillmentStatus(order.status)}
+                </span>
+              </div>
               <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
                 <span className="text-stone-400">Paystack Ref:</span>
                 {order.paystack_reference ? (
@@ -171,8 +189,11 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
           <div className="bg-white/5 border border-white/10 rounded-xl divide-y divide-white/5 overflow-hidden">
             {order.items && order.items.length > 0 ? (
-              order.items.map((item, idx) => (
-                <div key={idx} className="p-3.5 flex items-center justify-between gap-4">
+              order.items.map((rawItem, idx) => {
+                const item = normalizeOrderItem(rawItem as any);
+                const lineTotal = getOrderItemLineTotal(item);
+                return (
+                <div key={item.id || idx} className="p-3.5 flex items-center justify-between gap-4">
                   <div className="flex items-center gap-3 min-w-0">
                     {item.image_url ? (
                       <img
@@ -197,11 +218,12 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 
                   <div className="text-right shrink-0">
                     <span className="font-bold text-xs sm:text-sm text-[#D4AF37]">
-                      {formatNaira((item.price || 0) * (item.quantity || 1))}
+                      {formatNaira(lineTotal)}
                     </span>
                   </div>
                 </div>
-              ))
+                );
+              })
             ) : (
               <div className="p-6 text-center text-xs text-stone-400">
                 No items detailed in order payload.

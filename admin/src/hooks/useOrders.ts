@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
 import { Order, OrderStatus } from '../types';
+import { normalizeOrder } from '../lib/orders';
 
 export const useOrders = () => {
   const [orders, setOrders] = useState<Order[]>([]);
@@ -20,7 +21,7 @@ export const useOrders = () => {
         throw fetchErr;
       }
 
-      setOrders((data || []) as Order[]);
+      setOrders(((data || []) as Order[]).map(normalizeOrder));
     } catch (err: any) {
       setError(err.message || 'Failed to load orders');
     } finally {
@@ -39,13 +40,19 @@ export const useOrders = () => {
         { event: '*', schema: 'public', table: 'orders' },
         (payload) => {
           if (payload.eventType === 'INSERT') {
-            setOrders((prev) => [payload.new as Order, ...prev]);
-          } else if (payload.eventType === 'UPDATE') {
+            const incoming = normalizeOrder(payload.new as Order);
             setOrders((prev) =>
-              prev.map((o) => (o.id === payload.new.id ? (payload.new as Order) : o))
+              prev.some((o) => o.id === incoming.id)
+                ? prev.map((o) => (o.id === incoming.id ? incoming : o))
+                : [incoming, ...prev]
+            );
+          } else if (payload.eventType === 'UPDATE') {
+            const updated = normalizeOrder(payload.new as Order);
+            setOrders((prev) =>
+              prev.map((o) => (o.id === updated.id ? updated : o))
             );
           } else if (payload.eventType === 'DELETE') {
-            setOrders((prev) => prev.filter((o) => o.id === payload.old.id));
+            setOrders((prev) => prev.filter((o) => o.id !== payload.old.id));
           }
         }
       )
@@ -73,8 +80,9 @@ export const useOrders = () => {
       }
 
       if (data) {
+        const normalized = normalizeOrder(data as Order);
         setOrders((prev) =>
-          prev.map((o) => (o.id === orderId ? (data as Order) : o))
+          prev.map((o) => (o.id === orderId ? normalized : o))
         );
       } else {
         await fetchOrders();
