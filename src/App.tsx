@@ -606,9 +606,6 @@ const HorizontalGallery = ({ headingFont, setCurrentPage }: { headingFont: React
           {portfolioProjects.map((project) => (
             <div key={project.id} className="card" onClick={() => setCurrentPage('portfolio')}>
               <AppImage src={project.img} alt={project.title} className="w-full h-full object-cover" />
-              <div className="overlay"></div>
-              <p className="tip" style={headingFont}>{project.title}</p>
-              <p className="second-text font-sans">View Project</p>
             </div>
           ))}
         </div>
@@ -3054,7 +3051,7 @@ const PortfolioPage = ({ headingFont }: { headingFont: React.CSSProperties; }) =
                   <div key={`halves-${elements.length}`} className="grid grid-cols-1 md:grid-cols-2 gap-8 sm:gap-16">
                     {halfBuffer.map((project, idx) => (
                       <div key={idx} className="group cursor-pointer flex flex-col reveal-up">
-                        <div className={`w-full ${project.isVideo ? 'aspect-[9/16]' : 'aspect-[4/5]'} overflow-hidden mb-6 relative bg-stone-100 rounded-lg`}>
+                        <div className={`w-full ${project.isVideo ? 'aspect-[9/16]' : 'aspect-[4/5]'} overflow-hidden relative bg-stone-100 rounded-lg`}>
                           {project.isVideo ? (
                             <video
                               src={project.video}
@@ -3068,12 +3065,6 @@ const PortfolioPage = ({ headingFont }: { headingFont: React.CSSProperties; }) =
                             <AppImage src={project.img || ''} alt={project.title} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-1000" />
                           )}
                           <div className="absolute inset-0 bg-black/10 opacity-0 group-hover:opacity-100 transition-opacity duration-500"></div>
-                        </div>
-                        <div className="text-center md:text-left">
-                          <h2 style={headingFont} className="text-2xl sm:text-3xl text-[#2C2C2C] mb-3">{project.title}</h2>
-                          {project.caption && (
-                            <p className="text-xs sm:text-sm text-stone-500 font-light leading-relaxed max-w-md">{project.caption}</p>
-                          )}
                         </div>
                       </div>
                     ))}
@@ -3100,13 +3091,7 @@ const PortfolioPage = ({ headingFont }: { headingFont: React.CSSProperties; }) =
                     ) : (
                       <AppImage src={project.img || ''} alt={project.title} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-1000" />
                     )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-500"></div>
-                    <div className="absolute bottom-0 left-0 w-full p-6 sm:p-12 text-white transform translate-y-4 group-hover:translate-y-0 transition-transform duration-500 opacity-0 group-hover:opacity-100">
-                      <h2 style={headingFont} className="text-3xl sm:text-4xl md:text-5xl mb-3">{project.title}</h2>
-                      {project.caption && (
-                        <p className="text-xs sm:text-sm text-stone-300 font-light leading-relaxed max-w-2xl">{project.caption}</p>
-                      )}
-                    </div>
+                    <div className="absolute inset-0 bg-black/10 opacity-0 group-hover:opacity-100 transition-opacity duration-500"></div>
                   </div>
                 );
               } else {
