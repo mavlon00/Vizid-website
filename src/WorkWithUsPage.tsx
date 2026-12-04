@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
-import { CheckCircle, ArrowRight, Check, MessageCircle, Layers, Ruler, Sparkles, Building2 } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { CheckCircle, ArrowRight, Check, MessageCircle, Layers, Ruler, Sparkles, Building2, AlertCircle } from 'lucide-react';
 import { useIsomorphicLayoutEffect } from './App';
+import { supabase } from './supabase';
+import { serviceKeyToLabel, serviceLabelToKey, validateInquiryPayload, InquiryValidationError } from '../supabase/functions/_shared/inquiryLogic';
 
 interface WorkWithUsProps {
   headingFont: React.CSSProperties;
@@ -19,11 +21,13 @@ const formatWhatsAppNumber = (phone: string) => {
 
 export const WorkWithUsPage: React.FC<WorkWithUsProps> = ({
   headingFont,
+  selectedService = 'full',
+  setSelectedService,
   adminPhoneNumber = '09033225454',
 }) => {
-  // Form State
+  // Form State — initialized from Header/Footer selectedService
   const [formData, setFormData] = useState({
-    serviceType: 'Full Service',
+    serviceType: serviceKeyToLabel(selectedService),
     city: '',
     state: '',
     sqft: '',
@@ -35,7 +39,18 @@ export const WorkWithUsPage: React.FC<WorkWithUsProps> = ({
   });
 
   const [formSubmitted, setFormSubmitted] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [inquiryRef, setInquiryRef] = useState<string | null>(null);
   const [activeStep, setActiveStep] = useState(1);
+
+  // Keep form serviceType synchronized when Header/Footer changes selectedService
+  useEffect(() => {
+    setFormData((prev) => ({
+      ...prev,
+      serviceType: serviceKeyToLabel(selectedService),
+    }));
+  }, [selectedService]);
 
   useIsomorphicLayoutEffect(() => {
     window.scrollTo(0, 0);
@@ -45,43 +60,107 @@ export const WorkWithUsPage: React.FC<WorkWithUsProps> = ({
     e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>
   ) => {
     const { name, value } = e.target;
+    if (submitError) setSubmitError(null);
     setFormData((prev) => ({ ...prev, [name]: value }));
+    if (name === 'serviceType' && (value === 'Virtual Design' || value === 'Full Service')) {
+      setSelectedService?.(serviceLabelToKey(value));
+    }
   };
 
   const handleFormSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isSubmitting) return;
+    setSubmitError(null);
 
     const formDataObj = new FormData(e.currentTarget);
     const honeypot = String(formDataObj.get('company') ?? '').trim();
     if (honeypot) {
+      setSubmitError('Submission blocked.');
       return;
     }
 
     const now = Date.now();
     const lastSubmit = Number(window.localStorage.getItem('vizid_work_with_us_rate_limit') || '0');
     if (lastSubmit && now - lastSubmit < 30000) {
+      setSubmitError('Please wait a moment before submitting another inquiry.');
       return;
     }
-    window.localStorage.setItem('vizid_work_with_us_rate_limit', String(now));
 
-    setFormSubmitted(true);
-
+    let validated;
     try {
-      await fetch("/", {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: new URLSearchParams(formDataObj as any).toString(),
+      validated = validateInquiryPayload({
+        ...formData,
+        company: honeypot,
       });
-    } catch {
-      // Do not block the WhatsApp flow if the backup fetch fails.
+    } catch (err) {
+      if (err instanceof InquiryValidationError) {
+        setSubmitError(err.message);
+        return;
+      }
+      setSubmitError('Please check your inquiry details and try again.');
+      return;
     }
 
-    const cleanPhone = formatWhatsAppNumber(adminPhoneNumber);
-    const whatsappMessage = `🏡 *NEW VIZID STUDIO INQUIRY*\n\n📌 *Service Request:* ${formData.serviceType}\n📍 *Location:* ${formData.city}${formData.state ? `, ${formData.state}` : ''}\n📐 *Home Size:* ${formData.sqft || 'N/A'}\n\n⏱ *Timeline:*\n• *Start Time:* ${formData.start || 'N/A'}\n• *Target Completion:* ${formData.completion || 'N/A'}\n\n✨ *Inspiration & Vision:*\n• *Project Style:* ${formData.portfolio || 'N/A'}\n• *Pinterest Link:* ${formData.pinterest || 'N/A'}\n\n💬 *Reason / Vision:*\n${formData.reason || 'None provided'}`;
+    setIsSubmitting(true);
+    try {
+      const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+      const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
 
-    if (cleanPhone) {
-      const whatsappUrl = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(whatsappMessage)}`;
-      window.open(whatsappUrl, '_blank');
+      let savedId: string | null = null;
+      let savedViaEdge = false;
+
+      if (supabaseUrl && supabaseAnonKey) {
+        try {
+          const res = await fetch(`${supabaseUrl}/functions/v1/submit-inquiry`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: supabaseAnonKey,
+            },
+            body: JSON.stringify({ ...formData, company: '' }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.success) {
+            savedViaEdge = true;
+            savedId = data.inquiry_id || null;
+          } else if (res.status === 400 || res.status === 429) {
+            setSubmitError(data.error || 'Unable to submit inquiry. Please check your details.');
+            return;
+          }
+        } catch {
+          // Fall through to direct Supabase table insert if Edge Function is not yet deployed
+        }
+      }
+
+      if (!savedViaEdge) {
+        const { data: row, error: dbError } = await supabase
+          .from('studio_inquiries')
+          .insert(validated)
+          .select('id')
+          .single();
+
+        if (dbError) {
+          throw new Error('Unable to record your inquiry right now. Please try again or reach us directly on WhatsApp.');
+        }
+        savedId = row?.id || null;
+      }
+
+      window.localStorage.setItem('vizid_work_with_us_rate_limit', String(now));
+      setInquiryRef(savedId);
+      setFormSubmitted(true);
+
+      // Attempt optional WhatsApp handoff; inquiry is already persisted even if popups are blocked
+      const cleanPhone = formatWhatsAppNumber(adminPhoneNumber);
+      const whatsappMessage = `🏡 *NEW VIZID STUDIO INQUIRY*${savedId ? `\n🆔 *Ref:* ${savedId.slice(0, 8).toUpperCase()}` : ''}\n\n📌 *Service Request:* ${formData.serviceType}\n📍 *Location:* ${formData.city}${formData.state ? `, ${formData.state}` : ''}\n📐 *Home Size:* ${formData.sqft || 'N/A'}\n\n⏱ *Timeline:*\n• *Start Time:* ${formData.start || 'N/A'}\n• *Target Completion:* ${formData.completion || 'N/A'}\n\n✨ *Inspiration & Vision:*\n• *Project Style:* ${formData.portfolio || 'N/A'}\n• *Pinterest Link:* ${formData.pinterest || 'N/A'}\n\n💬 *Reason / Vision:*\n${formData.reason || 'None provided'}`;
+
+      if (cleanPhone) {
+        const whatsappUrl = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(whatsappMessage)}`;
+        window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err: any) {
+      setSubmitError(err?.message || 'Failed to submit inquiry. Please try again.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -95,7 +174,9 @@ export const WorkWithUsPage: React.FC<WorkWithUsProps> = ({
             Bespoke Turnkey Architecture &amp; Interior Design
           </p>
           <h1 style={headingFont} className="text-4xl sm:text-6xl lg:text-7xl font-light mb-6 leading-tight">
-            Full Service Interior Design
+            {formData.serviceType === 'Virtual Design'
+              ? 'Virtual Interior Design'
+              : 'Full Service Interior Design'}
           </h1>
           <p className="text-sm sm:text-base text-stone-300 font-light max-w-2xl mx-auto leading-relaxed mb-8">
             A comprehensive, end-to-end design experience for clients building custom residences, executing large-scale renovations, or furnishing luxury estates.
@@ -248,7 +329,12 @@ export const WorkWithUsPage: React.FC<WorkWithUsProps> = ({
                   Thank You For Your Inquiry
                 </h3>
                 <p className="text-xs sm:text-sm text-stone-600 max-w-md mx-auto leading-relaxed">
-                  Your project details for <strong>{formData.serviceType}</strong> have been prepared for WhatsApp transmission.
+                  Your inquiry for <strong>{formData.serviceType}</strong> has been received and saved by our studio team.
+                  {inquiryRef && (
+                    <span className="block mt-2 font-mono text-xs text-stone-700">
+                      Reference: #{inquiryRef.slice(0, 8).toUpperCase()}
+                    </span>
+                  )}
                 </p>
                 <div className="max-w-md mx-auto space-y-3 pt-2">
                   <a
@@ -271,9 +357,14 @@ export const WorkWithUsPage: React.FC<WorkWithUsProps> = ({
                 </div>
               </div>
             ) : (
-              <form name="inquiry" data-netlify="true" onSubmit={handleFormSubmit} className="space-y-8">
-                <input type="hidden" name="form-name" value="inquiry" />
+              <form name="inquiry" onSubmit={handleFormSubmit} className="space-y-8">
                 <input type="text" name="company" tabIndex={-1} autoComplete="off" aria-hidden="true" className="hidden" />
+                {submitError && (
+                  <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2.5">
+                    <AlertCircle size={16} className="shrink-0 mt-0.5" />
+                    <span>{submitError}</span>
+                  </div>
+                )}
                 {/* What type of design services */}
                 <div className="space-y-2">
                   <label className="block text-xs sm:text-sm font-medium text-stone-800">
@@ -476,9 +567,10 @@ export const WorkWithUsPage: React.FC<WorkWithUsProps> = ({
                 <div className="pt-4">
                   <button
                     type="submit"
-                    className="border border-stone-900 bg-white text-stone-900 px-8 py-3.5 text-[10px] tracking-[0.2em] uppercase font-bold hover:bg-stone-900 hover:text-white transition-colors duration-300 shadow-sm"
+                    disabled={isSubmitting}
+                    className="border border-stone-900 bg-white text-stone-900 px-8 py-3.5 text-[10px] tracking-[0.2em] uppercase font-bold hover:bg-stone-900 hover:text-white transition-colors duration-300 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    SEND INQUIRY
+                    {isSubmitting ? 'SENDING INQUIRY…' : 'SEND INQUIRY'}
                   </button>
                 </div>
               </form>

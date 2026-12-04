@@ -1,54 +1,57 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { preflight, json } from '../_shared/http.ts';
+import { decidePaymentOutcome, REVENUE_STATUSES, OrderStatus } from '../_shared/orderLogic.ts';
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+const REFERENCE_PATTERN = /^[A-Za-z0-9_-]{8,100}$/;
 
 serve(async (req) => {
-  if (req.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
-  }
+  const blocked = preflight(req);
+  if (blocked) return blocked;
 
   try {
-    // ── 1. Parse body ──────────────────────────────────────────────
-    const { reference } = await req.json() as { reference: string };
-    if (!reference) {
-      return new Response(
-        JSON.stringify({ error: 'Missing payment reference' }),
-        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+    // ── 1. Parse & validate body ───────────────────────────────────
+    let body: unknown;
+    try {
+      body = await req.json();
+    } catch {
+      return json(req, { error: 'Invalid JSON body' }, 400);
+    }
+
+    const reference =
+      body && typeof body === 'object' && typeof (body as Record<string, unknown>).reference === 'string'
+        ? ((body as Record<string, unknown>).reference as string).trim()
+        : '';
+
+    if (!reference || !REFERENCE_PATTERN.test(reference)) {
+      return json(req, { error: 'Invalid or missing payment reference' }, 400);
     }
 
     // ── 2. Authenticate caller ─────────────────────────────────────
     const authHeader = req.headers.get('Authorization');
     if (!authHeader) {
-      return new Response(
-        JSON.stringify({ error: 'Missing Authorization header' }),
-        { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+      return json(req, { error: 'Missing Authorization header' }, 401);
     }
 
-    const supabaseUser = createClient(
-      Deno.env.get('SUPABASE_URL')!,
-      Deno.env.get('SUPABASE_ANON_KEY')!,
-      { global: { headers: { Authorization: authHeader } } },
-    );
+    const supabaseUrl = Deno.env.get('SUPABASE_URL');
+    const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY');
+    const supabaseServiceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+
+    if (!supabaseUrl || !supabaseAnonKey || !supabaseServiceRoleKey) {
+      return json(req, { error: 'Payment verification service not configured' }, 500);
+    }
+
+    const supabaseUser = createClient(supabaseUrl, supabaseAnonKey, {
+      global: { headers: { Authorization: authHeader } },
+    });
 
     const { data: { user }, error: authError } = await supabaseUser.auth.getUser();
     if (authError || !user) {
-      return new Response(
-        JSON.stringify({ error: 'Unauthorized' }),
-        { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+      return json(req, { error: 'Unauthorized' }, 401);
     }
 
-    // ── 3. Fetch the pending order via service role ────────────────
-    const supabaseAdmin = createClient(
-      Deno.env.get('SUPABASE_URL')!,
-      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
-    );
+    // ── 3. Fetch order via service role ────────────────────────────
+    const supabaseAdmin = createClient(supabaseUrl, supabaseServiceRoleKey);
 
     const { data: order, error: orderError } = await supabaseAdmin
       .from('orders')
@@ -57,41 +60,26 @@ serve(async (req) => {
       .maybeSingle();
 
     if (orderError || !order) {
-      return new Response(
-        JSON.stringify({ error: 'Order not found for this reference' }),
-        { status: 404, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+      return json(req, { error: 'Order not found for this reference' }, 404);
     }
 
     if (order.user_id !== user.id) {
-      return new Response(
-        JSON.stringify({ error: 'Order does not belong to this user' }),
-        { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+      return json(req, { error: 'Order does not belong to this user' }, 403);
     }
 
-    // Idempotent — already paid is fine
-    if (order.status === 'paid') {
-      return new Response(
-        JSON.stringify({ success: true, order_id: order.id, already_paid: true }),
-        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+    // Idempotent — any paid/post-paid fulfillment state succeeds without modifying status
+    if (REVENUE_STATUSES.includes(order.status as OrderStatus)) {
+      return json(req, { success: true, order_id: order.id, already_paid: true }, 200);
     }
 
     if (order.status !== 'pending') {
-      return new Response(
-        JSON.stringify({ error: `Order is in terminal state: ${order.status}` }),
-        { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+      return json(req, { error: `Order is in terminal state: ${order.status}` }, 409);
     }
 
     // ── 4. Verify with Paystack server-side ────────────────────────
     const paystackSecretKey = Deno.env.get('PAYSTACK_SECRET_KEY');
     if (!paystackSecretKey) {
-      return new Response(
-        JSON.stringify({ error: 'Payment verification service not configured' }),
-        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+      return json(req, { error: 'Payment verification service not configured' }, 500);
     }
 
     const paystackRes = await fetch(
@@ -106,65 +94,82 @@ serve(async (req) => {
 
     const paystackData = await paystackRes.json();
 
-    if (!paystackRes.ok || !paystackData.status) {
-      return new Response(
-        JSON.stringify({ error: 'Paystack verification failed', detail: paystackData.message }),
-        { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+    if (!paystackRes.ok || !paystackData.status || !paystackData.data) {
+      return json(req, { error: 'Paystack verification failed' }, 502);
     }
 
     const txn = paystackData.data;
 
-    if (txn.status !== 'success') {
+    if (txn.reference !== reference) {
+      return json(req, { error: 'Transaction reference mismatch' }, 422);
+    }
+
+    // ── 5. Evaluate transition against authoritative order total ───
+    const outcome = decidePaymentOutcome({
+      orderStatus: order.status,
+      orderTotalNaira: order.total_amount,
+      txnStatus: String(txn.status || ''),
+      txnAmountKobo: Number(txn.amount),
+      txnCurrency: typeof txn.currency === 'string' ? txn.currency : undefined,
+    });
+
+    if (outcome.action === 'noop_already_paid') {
+      return json(req, { success: true, order_id: order.id, already_paid: true }, 200);
+    }
+
+    if (outcome.action === 'reject') {
+      return json(req, { error: outcome.reason }, 402);
+    }
+
+    if (outcome.action === 'mark_failed') {
       await supabaseAdmin
         .from('orders')
         .update({ status: 'failed' })
-        .eq('paystack_reference', reference);
+        .eq('paystack_reference', reference)
+        .eq('status', 'pending');
 
-      return new Response(
-        JSON.stringify({ error: `Payment not successful. Paystack status: ${txn.status}` }),
-        { status: 402, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
+      const statusCode = outcome.reason.includes('mismatch') ? 422 : 402;
+      return json(req, { error: outcome.reason }, statusCode);
     }
 
-    // ── 5. Amount check: Paystack returns kobo, orders store Naira ─
-    const paidNaira = txn.amount / 100;
-    const expectedNaira = Number(order.total_amount);
-
-    if (Math.abs(paidNaira - expectedNaira) > 0.01) {
-      await supabaseAdmin
-        .from('orders')
-        .update({ status: 'failed' })
-        .eq('paystack_reference', reference);
-
-      return new Response(
-        JSON.stringify({ error: `Amount mismatch: expected ${expectedNaira}, got ${paidNaira}` }),
-        { status: 422, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-      );
-    }
-
-    // ── 6. Mark paid via service role (bypasses RLS) ───────────────
-    const { error: updateError } = await supabaseAdmin
+    // ── 6. Mark paid atomically & idempotently (pending -> paid) ───
+    const { data: updated, error: updateError } = await supabaseAdmin
       .from('orders')
       .update({ status: 'paid' })
-      .eq('paystack_reference', reference);
+      .eq('paystack_reference', reference)
+      .eq('status', 'pending')
+      .select('id, status')
+      .maybeSingle();
 
     if (updateError) {
-      return new Response(
-        JSON.stringify({ error: 'Failed to record payment. Contact support with ref: ' + reference }),
-        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+      return json(
+        req,
+        { error: 'Failed to record payment. Contact support with ref: ' + reference },
+        500,
       );
     }
 
-    return new Response(
-      JSON.stringify({ success: true, order_id: order.id }),
-      { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-    );
+    // Handle concurrent webhook race: if 0 rows were updated, re-check status
+    if (!updated) {
+      const { data: latest } = await supabaseAdmin
+        .from('orders')
+        .select('id, status')
+        .eq('paystack_reference', reference)
+        .maybeSingle();
 
+      if (latest && REVENUE_STATUSES.includes(latest.status as OrderStatus)) {
+        return json(req, { success: true, order_id: latest.id, already_paid: true }, 200);
+      }
+
+      return json(
+        req,
+        { error: `Order status changed concurrently: ${latest?.status || 'unknown'}` },
+        409,
+      );
+    }
+
+    return json(req, { success: true, order_id: updated.id }, 200);
   } catch {
-    return new Response(
-      JSON.stringify({ error: 'Internal server error' }),
-      { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-    );
+    return json(req, { error: 'Internal server error' }, 500);
   }
 });

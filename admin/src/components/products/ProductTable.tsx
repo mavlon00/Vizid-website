@@ -30,6 +30,7 @@ export const ProductTable: React.FC<ProductTableProps> = ({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
+  const [failedImageIds, setFailedImageIds] = useState<Set<string>>(() => new Set());
 
   const availableCategories = useMemo(() => {
     const set = new Set<string>(['All', ...PRODUCT_CATEGORIES]);
@@ -150,17 +151,21 @@ export const ProductTable: React.FC<ProductTableProps> = ({
                     <td className="py-4 px-6">
                       <div className="flex items-center gap-4">
                         <div className="w-14 h-14 rounded-xl bg-stone-900 border border-white/10 overflow-hidden shrink-0 flex items-center justify-center shadow-sm">
-                          {product.image_url ? (
+                          {product.image_url && !failedImageIds.has(product.id) ? (
                             <img
                               src={product.image_url}
                               alt={product.name}
                               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                              onError={(e) => {
-                                (e.target as HTMLElement).style.display = 'none';
+                              onError={() => {
+                                setFailedImageIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(product.id);
+                                  return next;
+                                });
                               }}
                             />
                           ) : (
-                            <ImageIcon className="w-6 h-6 text-stone-500" />
+                            <ImageIcon className="w-6 h-6 text-stone-500" aria-label="No product image" />
                           )}
                         </div>
                         <div className="min-w-0 max-w-xs">

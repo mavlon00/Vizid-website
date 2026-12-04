@@ -30,13 +30,17 @@ export interface ProductFormData {
 
 export type OrderStatus = 'pending' | 'paid' | 'processing' | 'shipped' | 'delivered' | 'failed' | 'cancelled';
 
+export type PaymentStatus = 'unpaid' | 'paid' | 'failed' | 'cancelled';
+
+export type FulfillmentStatus = 'unfulfilled' | 'processing' | 'shipped' | 'delivered' | 'cancelled';
+
 export interface OrderItem {
   id?: string;
   name: string;
+  category?: string;
   price: number;
   quantity: number;
   image_url?: string;
-  category?: string;
 }
 
 export interface Order {

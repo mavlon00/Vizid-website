@@ -1,6 +1,18 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { createHmac } from 'https://deno.land/std@0.168.0/node/crypto.ts';
+import { decidePaymentOutcome } from '../_shared/orderLogic.ts';
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const normA = a.trim().toLowerCase();
+  const normB = b.trim().toLowerCase();
+  if (normA.length !== normB.length) return false;
+  let diff = 0;
+  for (let i = 0; i < normA.length; i++) {
+    diff |= normA.charCodeAt(i) ^ normB.charCodeAt(i);
+  }
+  return diff === 0;
+}
 
 serve(async (req) => {
   // Paystack sends POST only; reject anything else
@@ -9,7 +21,10 @@ serve(async (req) => {
   }
 
   const paystackSecretKey = Deno.env.get('PAYSTACK_SECRET_KEY');
-  if (!paystackSecretKey) {
+  const supabaseUrl = Deno.env.get('SUPABASE_URL');
+  const supabaseServiceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+
+  if (!paystackSecretKey || !supabaseUrl || !supabaseServiceRoleKey) {
     return new Response(JSON.stringify({ error: 'Webhook not configured' }), {
       status: 500,
       headers: { 'Content-Type': 'application/json' },
@@ -19,7 +34,7 @@ serve(async (req) => {
   // ── 1. Read raw body for signature verification ────────────────
   const rawBody = await req.text();
 
-  // ── 2. Verify HMAC-SHA512 signature ───────────────────────────
+  // ── 2. Verify HMAC-SHA512 signature (constant-time) ────────────
   const paystackSig = req.headers.get('x-paystack-signature');
   if (!paystackSig) {
     return new Response(JSON.stringify({ error: 'Invalid webhook signature' }), {
@@ -32,7 +47,7 @@ serve(async (req) => {
     .update(rawBody)
     .digest('hex');
 
-  if (paystackSig !== expectedSig) {
+  if (!timingSafeHexEqual(paystackSig, expectedSig)) {
     return new Response(JSON.stringify({ error: 'Invalid webhook signature' }), {
       status: 401,
       headers: { 'Content-Type': 'application/json' },
@@ -40,7 +55,7 @@ serve(async (req) => {
   }
 
   // ── 3. Parse event ─────────────────────────────────────────────
-  let event: { event: string; data: any };
+  let event: { event?: string; data?: Record<string, unknown> };
   try {
     event = JSON.parse(rawBody);
   } catch {
@@ -51,7 +66,7 @@ serve(async (req) => {
   }
 
   // Only handle charge.success; acknowledge all other events
-  if (event.event !== 'charge.success') {
+  if (event.event !== 'charge.success' || !event.data) {
     return new Response(JSON.stringify({ received: true }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
@@ -59,13 +74,16 @@ serve(async (req) => {
   }
 
   const txn = event.data;
-  const reference = txn.reference as string;
+  const reference = typeof txn.reference === 'string' ? txn.reference.trim() : '';
+  if (!reference) {
+    return new Response(JSON.stringify({ received: true, ignored: 'missing_reference' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
 
   // ── 4. Fetch order via service role ────────────────────────────
-  const supabaseAdmin = createClient(
-    Deno.env.get('SUPABASE_URL')!,
-    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
-  );
+  const supabaseAdmin = createClient(supabaseUrl, supabaseServiceRoleKey);
 
   const { data: order, error: orderError } = await supabaseAdmin
     .from('orders')
@@ -73,35 +91,60 @@ serve(async (req) => {
     .eq('paystack_reference', reference)
     .maybeSingle();
 
-  if (orderError || !order) {
-    // Don't leak info; Paystack must receive 200 or it will retry
-    return new Response(JSON.stringify({ received: true }), {
+  if (orderError) {
+    // Return 500 so Paystack retries transient DB failures
+    return new Response(JSON.stringify({ error: 'DB lookup failed' }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  if (!order) {
+    // Acknowledge to stop Paystack retries for unknown references
+    return new Response(JSON.stringify({ received: true, note: 'order_not_found' }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
   }
 
-  // Idempotent — already paid, nothing to do
-  if (order.status === 'paid') {
+  // ── 5. Evaluate transition against authoritative order total ───
+  const outcome = decidePaymentOutcome({
+    orderStatus: order.status,
+    orderTotalNaira: order.total_amount,
+    txnStatus: typeof txn.status === 'string' ? txn.status : 'success',
+    txnAmountKobo: Number(txn.amount),
+    txnCurrency: typeof txn.currency === 'string' ? txn.currency : undefined,
+  });
+
+  if (outcome.action === 'noop_already_paid') {
     return new Response(JSON.stringify({ received: true, already_paid: true }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
   }
 
-  // ── 5. Amount check (kobo → Naira) ─────────────────────────────
-  const paidNaira = (txn.amount as number) / 100;
-  const expectedNaira = Number(order.total_amount);
+  if (outcome.action === 'reject') {
+    return new Response(JSON.stringify({ received: true, note: outcome.reason }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
 
-  if (Math.abs(paidNaira - expectedNaira) > 0.01) {
-    // Mark failed so we can investigate
-    await supabaseAdmin
+  if (outcome.action === 'mark_failed') {
+    const { error: failErr } = await supabaseAdmin
       .from('orders')
       .update({ status: 'failed' })
-      .eq('paystack_reference', reference);
+      .eq('paystack_reference', reference)
+      .eq('status', 'pending');
 
-    // Still return 200 so Paystack stops retrying; we log it for review
-    return new Response(JSON.stringify({ received: true, error: 'amount_mismatch' }), {
+    if (failErr) {
+      return new Response(JSON.stringify({ error: 'DB update failed' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response(JSON.stringify({ received: true, error: outcome.reason }), {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
     });
@@ -112,7 +155,7 @@ serve(async (req) => {
     .from('orders')
     .update({ status: 'paid' })
     .eq('paystack_reference', reference)
-    .eq('status', 'pending'); // only update if still pending
+    .eq('status', 'pending');
 
   if (updateError) {
     // Return 500 so Paystack retries
