@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, lazy, Suspense } from 'react';
 import { Search, User, ShoppingBag, Menu, X, MessageCircle, Globe, Play, ChevronRight, ChevronLeft, Filter, Heart, CheckCircle, Eye, EyeOff, AlertCircle } from 'lucide-react';
 import videoA from './assets/videos/hero/hero-a.mp4';
 import videoB from './assets/videos/hero/hero-b.mp4';
@@ -8,26 +8,50 @@ import pexelsBertel from './assets/images/hero/interior-hero-a.jpg';
 import pexelsDrew from './assets/images/hero/interior-hero-b.jpg';
 import pexelsKitchen from './assets/images/hero/interior-kitchen.jpg';
 
-import { WorkWithUsPage } from './WorkWithUsPage';
-import { ReadPage } from './ReadPage';
-import { VizidDecorAcademyPage } from './VizidDecorAcademyPage';
+const WorkWithUsPage = lazy(() =>
+  import('./WorkWithUsPage').then((m) => ({ default: m.WorkWithUsPage }))
+);
+const ReadPage = lazy(() =>
+  import('./ReadPage').then((m) => ({ default: m.ReadPage }))
+);
+const VizidDecorAcademyPage = lazy(() =>
+  import('./VizidDecorAcademyPage').then((m) => ({ default: m.VizidDecorAcademyPage }))
+);
 import { supabase } from './supabase';
 import { PendingShoppingAction } from './auth/types';
 import { getCheckoutAuthDecision } from './auth/shopAuth';
 import { validateEmail, validatePassword, validateFullName, formatAuthErrorMessage } from './auth/validation';
-import { validatePaystackPublicKey, buildCreateOrderPayload, CreateOrderResponse } from './orders/checkout';
+import {
+  validatePaystackPublicKey,
+  buildCreateOrderPayload,
+  createCheckoutIdempotencyKey,
+  CreateOrderResponse,
+} from './orders/checkout';
+import {
+  StoredShopProduct,
+  StoredCartItem,
+  loadCart,
+  saveCart,
+  loadWishlist,
+  saveWishlist,
+  addCartItem,
+  removeCartItem,
+  updateCartQty,
+  isProductWishlisted,
+  toggleWishlistItem,
+  removeWishlistItem,
+  reconcileShopStateOnAuthChange,
+} from './store/shopStore';
+const WishlistDrawer = lazy(() =>
+  import('./components/WishlistDrawer').then((m) => ({ default: m.WishlistDrawer }))
+);
+const CustomerProfile = lazy(() =>
+  import('./components/CustomerProfile').then((m) => ({ default: m.CustomerProfile }))
+);
+
+import { useRevealOnScroll } from './hooks/useRevealOnScroll';
 
 export const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
-
-const loadAnimationDependencies = async () => {
-  const [{ default: gsap }, { ScrollTrigger }] = await Promise.all([
-    import('gsap'),
-    import('gsap/ScrollTrigger'),
-  ]);
-
-  gsap.registerPlugin(ScrollTrigger);
-  return { gsap, ScrollTrigger };
-};
 
 const fallbackImageSrc = "data:image/svg+xml;charset=UTF-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1200' height='900'%3E%3Crect width='1200' height='900' fill='%23e5e7eb'/%3E%3Ctext x='50%25' y='50%25' dominant-baseline='middle' text-anchor='middle' font-family='Arial, Helvetica, sans-serif' font-size='32' fill='%23626a75'%3EImage not available%3C/text%3E%3C/svg%3E";
 
@@ -121,6 +145,12 @@ const Header = ({
     setHoveredMenu(null);
   };
 
+  const displayName = session
+    ? session.user?.user_metadata?.full_name?.split(' ')[0] ||
+      session.user?.email?.split('@')[0] ||
+      'Account'
+    : null;
+
   return (
     <header className="sticky top-0 z-50 bg-[#4A4F4C] w-full text-white shadow-md">
       <div className="max-w-[100rem] mx-auto px-4 sm:px-6 lg:px-12 w-full">
@@ -190,6 +220,40 @@ const Header = ({
                 Learn & Enroll
               </button>
             </div>
+
+            {/* Desktop Authentication Controls */}
+            <div className="border-l border-stone-500/50 pl-6 ml-6 h-8 flex items-center gap-4">
+              {session ? (
+                <>
+                  <button
+                    onClick={() => handleNav('profile')}
+                    className={`flex items-center gap-1.5 text-[11px] tracking-[0.14em] uppercase font-medium hover:text-stone-300 transition-colors ${
+                      currentPage === 'profile' ? 'border-b border-white pb-0.5' : ''
+                    }`}
+                    title="My Account"
+                  >
+                    <User size={14} />
+                    <span>{displayName}</span>
+                  </button>
+                  <button
+                    onClick={onLogout}
+                    className="text-[10px] tracking-[0.16em] uppercase text-stone-300 hover:text-rose-200 transition-colors"
+                  >
+                    Sign Out
+                  </button>
+                </>
+              ) : (
+                <button
+                  onClick={() => handleNav('auth')}
+                  className={`flex items-center gap-1.5 text-[11px] tracking-[0.14em] uppercase font-medium hover:text-stone-300 transition-colors ${
+                    currentPage === 'auth' || currentPage === 'signup' ? 'border-b border-white pb-0.5' : ''
+                  }`}
+                >
+                  <User size={14} />
+                  <span>Sign In</span>
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="flex items-center space-x-4 lg:hidden"></div>
@@ -210,11 +274,25 @@ const Header = ({
           ))}
           <div className="pt-6 border-t border-stone-600 flex justify-between items-center text-xs text-stone-300">
             {session ? (
-              <div className="flex items-center justify-between w-full">
-                <span className="text-[11px] text-stone-200">
-                  Signed in: <strong className="text-white">{session.user.user_metadata?.full_name?.split(' ')[0] || session.user.email?.split('@')[0]}</strong>
-                </span>
-                <button onClick={onLogout} className="uppercase tracking-widest text-rose-300 hover:text-white">Sign Out</button>
+              <div className="flex items-center justify-between w-full gap-4">
+                <button
+                  onClick={() => handleNav('profile')}
+                  className="flex items-center gap-2 text-[11px] text-stone-200 hover:text-white transition-colors text-left"
+                >
+                  <User size={14} />
+                  <span>
+                    Account: <strong className="text-white">{displayName}</strong>
+                  </span>
+                </button>
+                <button
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    onLogout?.();
+                  }}
+                  className="uppercase tracking-widest text-rose-300 hover:text-white"
+                >
+                  Sign Out
+                </button>
               </div>
             ) : (
               <div className="flex items-center justify-between w-full">
@@ -246,6 +324,7 @@ const Footer = ({
 
   const handleNewsletterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || newsletterSubscribed) return;
 
     const formElement = e.currentTarget as HTMLFormElement;
     const honeypot = (formElement.elements.namedItem('company') as HTMLInputElement | null)?.value?.trim();
@@ -307,19 +386,16 @@ const Footer = ({
             Designing spaces that feel curated, cozy, and timeless. Join our newsletter to receive design tips, project reveals, and exclusive launches directly to your inbox.
           </p>
           {newsletterSubscribed ? (
-            <div className="max-w-md space-y-3">
-              <div className="flex items-center space-x-2.5 text-xs text-emerald-400 bg-stone-800/90 p-3.5 border border-emerald-500/30">
-                <CheckCircle size={18} className="shrink-0 text-emerald-400" />
-                <span>You're subscribed! Welcome to the Vizid circle.</span>
+            <div className="max-w-md">
+              <div className="flex items-start space-x-2.5 text-xs text-emerald-300 bg-stone-800/90 p-4 border border-emerald-500/30">
+                <CheckCircle size={18} className="shrink-0 text-emerald-400 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-semibold text-white">Welcome to the Vizid Circle</p>
+                  <p className="text-stone-300 font-light leading-relaxed">
+                    Thank you for subscribing. We&apos;ll share curated design notes, project reveals, and private collection launches directly to your inbox.
+                  </p>
+                </div>
               </div>
-              <a
-                href={`https://wa.me/2349033225454?text=${encodeURIComponent(`✨ *NEW VIZID NEWSLETTER SUBSCRIBER*\n\n📧 *Email:* ${emailInput.trim()}`)}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="block text-center text-[10px] tracking-[0.15em] uppercase font-medium text-stone-400 hover:text-white transition-colors"
-              >
-                Notify admin via WhatsApp →
-              </a>
             </div>
           ) : (
             <form onSubmit={handleNewsletterSubmit} className="max-w-md space-y-1.5" noValidate>
@@ -335,18 +411,20 @@ const Footer = ({
                 <input
                   type="email"
                   value={emailInput}
+                  disabled={isSubmitting}
                   onChange={(e) => {
                     setEmailInput(e.target.value);
                     if (emailError) setEmailError('');
                   }}
                   placeholder="Enter your email address"
-                  className="bg-stone-800 border border-stone-700 text-xs px-4 py-3 text-white placeholder-stone-500 focus:outline-none focus:border-stone-400 w-full"
+                  className="bg-stone-800 border border-stone-700 text-xs px-4 py-3 text-white placeholder-stone-500 focus:outline-none focus:border-stone-400 w-full disabled:opacity-60"
                 />
                 <button
                   type="submit"
-                  className="bg-stone-100 text-stone-900 text-[10px] tracking-[0.2em] uppercase font-semibold px-6 hover:bg-stone-300 transition-colors shrink-0"
+                  disabled={isSubmitting}
+                  className="bg-stone-100 text-stone-900 text-[10px] tracking-[0.2em] uppercase font-semibold px-6 hover:bg-stone-300 transition-colors shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
                 >
-                  Join
+                  {isSubmitting ? 'Joining…' : 'Join'}
                 </button>
               </div>
               {emailError && (
@@ -1070,56 +1148,29 @@ const HomePage = ({ headingFont, setCurrentPage }: { headingFont: React.CSSPrope
     }
   ];
 
-  useIsomorphicLayoutEffect(() => {
-    let cancelled = false;
-    let ctx: { revert: () => void } | undefined;
+  // Pause hero video when scrolled off-screen to keep scrolling fluid
+  useEffect(() => {
+    const video = heroVideoRef.current;
+    if (!video || typeof IntersectionObserver === 'undefined') return undefined;
 
-    const initializeAnimations = async () => {
-      try {
-        const [{ default: gsap }, { ScrollTrigger }] = await Promise.all([
-          import('gsap'),
-          import('gsap/ScrollTrigger'),
-        ]);
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) {
+          void video.play().catch(() => {});
+        } else {
+          video.pause();
+        }
+      },
+      { threshold: 0.05 },
+    );
 
-        if (cancelled) return;
-        gsap.registerPlugin(ScrollTrigger);
-
-        ctx = gsap.context(() => {
-          const elements = document.querySelectorAll('.reveal-up');
-          elements.forEach((el) => {
-            gsap.fromTo(
-              el,
-              { y: 40, opacity: 0 },
-              {
-                y: 0,
-                opacity: 1,
-                duration: 0.9,
-                ease: 'power3.out',
-                scrollTrigger: {
-                  trigger: el,
-                  start: 'top 88%',
-                  toggleActions: 'play none none reverse'
-                }
-              }
-            );
-          });
-        });
-      } catch {
-        // Animation can be deferred without blocking the initial render.
-      }
-    };
-
-    void initializeAnimations();
-
-    return () => {
-      cancelled = true;
-      ctx?.revert();
-    };
-  }, []);
+    observer.observe(video);
+    return () => observer.disconnect();
+  }, [currentHeroVideo]);
 
   useEffect(() => {
     const video = heroVideoRef.current;
-    if (!video) return;
+    if (!video) return undefined;
 
     const handleEnded = () => {
       setCurrentHeroVideo((prev) => (prev + 1) % heroVideos.length);
@@ -1210,7 +1261,7 @@ const HomePage = ({ headingFont, setCurrentPage }: { headingFont: React.CSSPrope
               At VIZID, design has always been about how a space makes you feel—not just how it looks. Guided by timeless craftsmanship and modern architectural innovation, our Afro-Minimalist aesthetic blends rich indigenous hardwoods, organic stone, and warm ambient light—creating homes that feel deeply authentic, comforting, and effortlessly regal.
             </p>
             <button
-              onClick={() => setCurrentPage('read')}
+              onClick={() => setCurrentPage('about')}
               className="border border-[#B3A090] text-stone-100 hover:bg-stone-100 hover:text-[#4A3525] uppercase text-[10px] sm:text-[11px] tracking-[0.25em] font-medium px-10 py-4 transition-all duration-300"
             >
               About
@@ -1647,18 +1698,12 @@ const ShopCard = ({
 }: {
   product: ShopProduct;
   isWishlisted: boolean;
-  onToggleWishlist: (id: string | number) => void;
+  onToggleWishlist: (product: ShopProduct) => void;
   onAddToCart: (p: ShopProduct) => void;
   onClick: () => void;
 }) => {
-  const [hovered, setHovered] = useState(false);
-
   return (
-    <div
-      className="shop-card group cursor-pointer"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-    >
+    <div className="shop-card group cursor-pointer">
       {/* Square Image container */}
       <div
         className="relative w-full overflow-hidden bg-[#f5f3f0]"
@@ -1680,11 +1725,13 @@ const ShopCard = ({
           )}
         </div>
 
-        {/* Wishlist */}
+        {/* Wishlist — always visible on touch/mobile, hover-reveal on desktop unless active */}
         <button
-          onClick={(e) => { e.stopPropagation(); onToggleWishlist(product.id); }}
-          className={`absolute top-3 right-3 p-2 bg-white shadow-sm transition-all duration-200 ${
-            isWishlisted ? 'opacity-100' : hovered ? 'opacity-100' : 'opacity-0'
+          type="button"
+          onClick={(e) => { e.stopPropagation(); onToggleWishlist(product); }}
+          aria-label={isWishlisted ? `Remove ${product.name} from wishlist` : `Save ${product.name} to wishlist`}
+          className={`absolute top-3 right-3 p-2 bg-white/95 shadow-sm transition-all duration-200 ${
+            isWishlisted ? 'opacity-100' : 'opacity-100 lg:opacity-0 lg:group-hover:opacity-100'
           }`}
         >
           <Heart
@@ -1693,17 +1740,12 @@ const ShopCard = ({
           />
         </button>
 
-        {/* Add to Cart — slide up */}
-        <div
-          className="absolute bottom-0 left-0 right-0 transition-all duration-300 ease-out"
-          style={{
-            transform: hovered ? 'translateY(0)' : 'translateY(100%)',
-            opacity: hovered ? 1 : 0,
-          }}
-        >
+        {/* Add to Cart — accessible on touch/mobile, hover slide-up on desktop */}
+        <div className="absolute bottom-0 left-0 right-0 transition-all duration-300 ease-out translate-y-0 opacity-100 lg:translate-y-full lg:opacity-0 lg:group-hover:translate-y-0 lg:group-hover:opacity-100">
           <button
+            type="button"
             onClick={(e) => { e.stopPropagation(); onAddToCart(product); }}
-            className="w-full bg-white/95 hover:bg-[#2C2C2C] hover:text-white text-[#2C2C2C] text-[10px] font-semibold uppercase tracking-[0.18em] py-3.5 transition-all duration-200 flex items-center justify-center gap-2 backdrop-blur-sm"
+            className="w-full bg-white/95 hover:bg-[#2C2C2C] hover:text-white text-[#2C2C2C] text-[10px] font-semibold uppercase tracking-[0.18em] py-3 sm:py-3.5 transition-all duration-200 flex items-center justify-center gap-2 backdrop-blur-sm"
           >
             <ShoppingBag size={12} />
             Add to Cart
@@ -1712,7 +1754,7 @@ const ShopCard = ({
       </div>
 
       {/* Card info below image */}
-      <div className="pt-3 pb-1">
+      <div className="pt-3 pb-1" onClick={onClick}>
         <p className="text-[12px] text-stone-500 uppercase tracking-[0.12em] font-medium mb-1">
           {product.category}
         </p>
@@ -1733,56 +1775,132 @@ const ShopPage = ({
   setCurrentPage,
   session,
   onLogout,
+  cartItems,
+  wishlistItems,
+  onAddToCart,
+  onRemoveFromCart,
+  onChangeCartQty,
+  onClearCart,
+  onToggleWishlist,
+  onRemoveFromWishlist,
 }: {
   headingFont: React.CSSProperties;
   setCurrentPage?: (page: string) => void;
   session?: any;
   onLogout?: () => void;
+  cartItems: CartItem[];
+  wishlistItems: StoredShopProduct[];
+  onAddToCart: (p: ShopProduct) => void;
+  onRemoveFromCart: (id: string | number) => void;
+  onChangeCartQty: (id: string | number, delta: number) => void;
+  onClearCart: () => void;
+  onToggleWishlist: (p: ShopProduct) => boolean;
+  onRemoveFromWishlist: (id: string | number) => void;
 }) => {
   const [activeCategory, setActiveCategory] = useState<string>('New');
-  const [cartItems, setCartItems] = useState<CartItem[]>([]);
-  const [wishlist, setWishlist] = useState<Set<string | number>>(new Set());
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState<ShopProduct | null>(null);
   const [isCartOpen, setIsCartOpen] = useState(false);
-  const [addedToast, setAddedToast] = useState<string | null>(null);
+  const [isWishlistOpen, setIsWishlistOpen] = useState(false);
+  const [toast, setToast] = useState<{
+    message: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
+  const showToast = (message: string, actionLabel?: string, onAction?: () => void) => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast({ message, actionLabel, onAction });
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const [products, setProducts] = useState<ShopProduct[]>([]);
+  const [isLoadingProducts, setIsLoadingProducts] = useState(true);
+  const [productsError, setProductsError] = useState<string | null>(null);
+
+  const fetchProducts = async () => {
+    try {
+      setIsLoadingProducts(true);
+      setProductsError(null);
+      const { data, error } = await supabase
+        .from('products')
+        .select('*')
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        throw error;
+      }
+
+      const mapped: ShopProduct[] = (data || []).map((item: any) => ({
+        id: item.id,
+        name: item.name,
+        category: item.category,
+        priceNaira: item.price ? Number(item.price) : 0,
+        img: item.image_url || fallbackImageSrc,
+        description: item.description || '',
+      }));
+      setProducts(mapped);
+    } catch (err: any) {
+      setProductsError(err?.message || 'Unable to load products. Please check your connection and try again.');
+    } finally {
+      setIsLoadingProducts(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchProducts();
+  }, []);
+
   // Preserve and complete intended shopping action after returning from authentication
   useEffect(() => {
-    if (session) {
-      try {
-        const stored = sessionStorage.getItem('vizid_pending_shop_action');
-        if (stored) {
-          const action: PendingShoppingAction = JSON.parse(stored);
-          if (action.type === 'wishlist') {
-            setWishlist((prev) => {
-              const next = new Set(prev);
-              next.add(action.productId);
-              return next;
-            });
-            setAddedToast('Saved to your favourites');
-            setTimeout(() => setAddedToast(null), 2500);
-          } else if (action.type === 'add_to_cart') {
-            const p = action.product;
-            setCartItems((prev) => {
-              const existing = prev.find((i) => i.id === p.id);
-              if (existing) return prev.map((i) => i.id === p.id ? { ...i, qty: i.qty + 1 } : i);
-              return [...prev, { ...p, qty: 1 }];
-            });
-            setAddedToast(`${p.name} added to cart`);
-            setTimeout(() => setAddedToast(null), 2500);
-          } else if (action.type === 'checkout') {
-            setIsCheckoutOpen(true);
+    if (!session) return;
+    try {
+      const stored = sessionStorage.getItem('vizid_pending_shop_action');
+      if (!stored) return;
+      const action: PendingShoppingAction = JSON.parse(stored);
+
+      if (action.type === 'wishlist') {
+        const targetProduct =
+          action.product || products.find((p) => String(p.id) === String(action.productId));
+        if (targetProduct) {
+          if (!isProductWishlisted(wishlistItems, targetProduct.id)) {
+            onToggleWishlist(targetProduct);
           }
+          showToast(`${targetProduct.name} saved to your wishlist`, 'View Wishlist', () => setIsWishlistOpen(true));
+          sessionStorage.removeItem('vizid_pending_shop_action');
+        } else if (!isLoadingProducts) {
           sessionStorage.removeItem('vizid_pending_shop_action');
         }
-      } catch {
-        // Pending shop actions are optional and safely ignored if content is malformed.
+        return;
       }
+
+      if (action.type === 'view_wishlist') {
+        setIsWishlistOpen(true);
+      } else if (action.type === 'add_to_cart') {
+        const p = action.product;
+        onAddToCart(p);
+        showToast(`${p.name} added to cart`, 'View Cart', () => setIsCartOpen(true));
+      } else if (action.type === 'checkout') {
+        setIsCheckoutOpen(true);
+      }
+      sessionStorage.removeItem('vizid_pending_shop_action');
+    } catch {
+      // Pending shop actions are optional and safely ignored if content is malformed.
     }
-  }, [session]);
+  }, [session, products, isLoadingProducts]);
 
   const requireAuth = (action: PendingShoppingAction) => {
     try {
@@ -1790,39 +1908,6 @@ const ShopPage = ({
     } catch {}
     setCurrentPage?.('auth');
   };
-
-  const [products, setProducts] = useState<ShopProduct[]>([]);
-  const [isLoadingProducts, setIsLoadingProducts] = useState(true);
-
-  useEffect(() => {
-    async function fetchProducts() {
-      try {
-        setIsLoadingProducts(true);
-        const { data, error } = await supabase
-          .from('products')
-          .select('*')
-          .order('created_at', { ascending: false });
-
-        if (!error && data) {
-          const mapped: ShopProduct[] = data.map((item: any) => ({
-            id: item.id,
-            name: item.name,
-            category: item.category,
-            priceNaira: item.price ? Number(item.price) : 0,
-            img: item.image_url || fallbackImageSrc,
-            description: item.description || '',
-          }));
-          setProducts(mapped);
-        }
-      } catch {
-        // Product catalog failures are handled by the empty state.
-      } finally {
-        setIsLoadingProducts(false);
-      }
-    }
-
-    fetchProducts();
-  }, []);
 
   const navTabs = [
     'New',
@@ -1854,71 +1939,68 @@ const ShopPage = ({
       requireAuth({ type: 'add_to_cart', product: p });
       return;
     }
-    setCartItems((prev) => {
-      const existing = prev.find((i) => i.id === p.id);
-      if (existing) return prev.map((i) => i.id === p.id ? { ...i, qty: i.qty + 1 } : i);
-      return [...prev, { ...p, qty: 1 }];
-    });
-    setAddedToast(p.name);
-    setTimeout(() => setAddedToast(null), 2500);
+    onAddToCart(p);
+    showToast(`${p.name} added to cart`, 'View Cart', () => setIsCartOpen(true));
   };
 
-  const handleRemoveFromCart = (id: string | number) => {
-    setCartItems((prev) => prev.filter((i) => i.id !== id));
-  };
-
-  const handleChangeQty = (id: string | number, delta: number) => {
-    setCartItems((prev) =>
-      prev
-        .map((i) => i.id === id ? { ...i, qty: i.qty + delta } : i)
-        .filter((i) => i.qty > 0)
-    );
-  };
-
-  const handleToggleWishlist = (id: string | number) => {
+  const handleToggleWishlist = (p: ShopProduct) => {
     if (!session) {
-      requireAuth({ type: 'wishlist', productId: id });
+      requireAuth({ type: 'wishlist', productId: p.id, product: p });
       return;
     }
-    setWishlist((prev) => {
-      const next = new Set(prev);
-      next.has(id) ? next.delete(id) : next.add(id);
-      return next;
-    });
+    const added = onToggleWishlist(p);
+    if (added) {
+      showToast(`${p.name} saved to your wishlist`, 'View Wishlist', () => setIsWishlistOpen(true));
+    } else {
+      showToast(`${p.name} removed from your wishlist`);
+    }
   };
 
   return (
-    <div className="w-full min-h-screen text-stone-900 overflow-x-hidden" style={{ background: '#fff' }}>
+    <div className="w-full min-h-screen text-stone-900 overflow-x-clip" style={{ background: '#fff' }}>
 
-      {/* ── Hero + nav wrapper: image sits behind both ── */}
-      <div className="relative w-full" style={{ height: 'clamp(340px, 50vw, 640px)' }}>
-
-        {/* ── Background image (behind nav + text) ── */}
+      {/* ── Hero banner ── */}
+      <div className="relative w-full" style={{ height: 'clamp(280px, 42vw, 540px)' }}>
         <img
           src="/shop-hero.jpg"
           alt="Shop hero"
           className="absolute inset-0 w-full h-full object-cover object-center"
         />
-        {/* Gradient overlay */}
         <div
           className="absolute inset-0"
           style={{
             background:
-              'linear-gradient(to bottom, rgba(0,0,0,0.58) 0%, rgba(0,0,0,0.40) 50%, rgba(0,0,0,0.65) 100%)',
+              'linear-gradient(to bottom, rgba(0,0,0,0.48) 0%, rgba(0,0,0,0.35) 50%, rgba(0,0,0,0.65) 100%)',
           }}
         />
+        <div className="absolute inset-0 flex flex-col items-center justify-end pb-12 sm:pb-16 text-center px-6 pointer-events-none">
+          <p className="text-[11px] tracking-[0.4em] uppercase text-white/75 font-medium mb-4">
+            Curated Collections
+          </p>
+          <h1
+            className="text-white leading-tight"
+            style={{
+              ...headingFont,
+              fontSize: 'clamp(2.4rem, 6vw, 5rem)',
+              letterSpacing: '-0.01em',
+              textShadow: '0 4px 28px rgba(0,0,0,0.35)',
+            }}
+          >
+            Shop Our World
+          </h1>
+        </div>
+      </div>
 
-        {/* ── Shop-specific sticky sub-header ── */}
-        <div
-          className="sticky top-[80px] z-30"
-          style={{
-            borderBottom: '1px solid rgba(255,255,255,0.22)',
-            background: 'rgba(0,0,0,0.32)',
-            backdropFilter: 'blur(12px)',
-            WebkitBackdropFilter: 'blur(12px)',
-          }}
-        >
-
+      {/* ── Shop-specific sticky sub-header (independent of hero container) ── */}
+      <div
+        className="sticky top-[80px] z-30 w-full shadow-sm"
+        style={{
+          borderBottom: '1px solid rgba(255,255,255,0.14)',
+          background: 'rgba(34, 37, 35, 0.94)',
+          backdropFilter: 'blur(12px)',
+          WebkitBackdropFilter: 'blur(12px)',
+        }}
+      >
         {/* Row 1: Search | Logo | Icons */}
         <div className="max-w-[1400px] mx-auto px-6 sm:px-10">
           <div className="flex items-center justify-between h-[52px]">
@@ -1938,6 +2020,7 @@ const ShopPage = ({
                   <button
                     onClick={() => { setSearchOpen(false); setSearchQuery(''); }}
                     className="text-white/70 hover:text-white transition-colors"
+                    aria-label="Clear search"
                   >
                     <X size={12} />
                   </button>
@@ -1972,10 +2055,7 @@ const ShopPage = ({
                     requireAuth({ type: 'view_wishlist' });
                     return;
                   }
-                  if (wishlist.size === 0) {
-                    setAddedToast('Your favourites list is currently empty');
-                    setTimeout(() => setAddedToast(null), 2500);
-                  }
+                  setIsWishlistOpen(true);
                 }}
                 title="Saved Items"
                 aria-label="Saved Items"
@@ -1984,11 +2064,11 @@ const ShopPage = ({
                 <Heart
                   size={17}
                   strokeWidth={1.5}
-                  className={wishlist.size > 0 ? 'fill-white text-white' : ''}
+                  className={wishlistItems.length > 0 ? 'fill-white text-white' : ''}
                 />
-                {wishlist.size > 0 && (
+                {wishlistItems.length > 0 && (
                   <span className="absolute -top-1.5 -right-1.5 bg-white text-stone-900 text-[8px] w-3.5 h-3.5 rounded-full flex items-center justify-center font-bold">
-                    {wishlist.size}
+                    {wishlistItems.length}
                   </span>
                 )}
               </button>
@@ -2011,7 +2091,7 @@ const ShopPage = ({
         </div>
 
         {/* Row 2: Category tabs */}
-        <div style={{ borderTop: '1px solid rgba(255,255,255,0.18)' }}>
+        <div style={{ borderTop: '1px solid rgba(255,255,255,0.14)' }}>
           <div className="max-w-[1400px] mx-auto px-4 sm:px-8">
             <div className="flex items-center overflow-x-auto scrollbar-hide">
               {navTabs.map((tab) => {
@@ -2042,70 +2122,112 @@ const ShopPage = ({
             </div>
           </div>
         </div>
-        </div>
-
-        {/* ── Hero text (sits inside the shared wrapper, below the nav) ── */}
-        <div className="absolute inset-0 flex flex-col items-center justify-end pb-14 text-center px-6 pointer-events-none">
-          <p className="text-[11px] tracking-[0.4em] uppercase text-white/75 font-medium mb-4">
-            Curated Collections
-          </p>
-          <h1
-            className="text-white leading-tight"
-            style={{
-              ...headingFont,
-              fontSize: 'clamp(2.6rem, 6vw, 5rem)',
-              letterSpacing: '-0.01em',
-              textShadow: '0 4px 28px rgba(0,0,0,0.35)',
-            }}
-          >
-            Shop Our World
-          </h1>
-        </div>
       </div>
 
       {/* ── Main content area ── */}
       <div className="max-w-[1400px] mx-auto px-6 sm:px-10 pt-10 pb-28">
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-x-5 gap-y-10">
-          {filtered.map((product) => (
-            <ShopCard
-              key={product.id}
-              product={product}
-              isWishlisted={wishlist.has(product.id)}
-              onToggleWishlist={handleToggleWishlist}
-              onAddToCart={handleAddToCart}
-              onClick={() => setSelectedProduct(product)}
-            />
-          ))}
+        {isLoadingProducts ? (
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-x-5 gap-y-10" aria-busy="true" aria-label="Loading products">
+            {Array.from({ length: 8 }).map((_, idx) => (
+              <div key={idx} className="animate-pulse">
+                <div className="w-full aspect-square bg-stone-200/80 mb-3" />
+                <div className="h-3 w-20 bg-stone-200 mb-2" />
+                <div className="h-4 w-3/4 bg-stone-200 mb-2" />
+                <div className="h-3.5 w-24 bg-stone-200" />
+              </div>
+            ))}
+          </div>
+        ) : productsError ? (
+          <div className="flex flex-col items-center justify-center py-28 text-center px-4">
+            <AlertCircle size={32} className="text-rose-500 mb-4" />
+            <h2
+              style={{ ...headingFont, fontFamily: '"Cormorant Garamond", "Playfair Display", Georgia, serif' }}
+              className="text-3xl text-[#1a1a1a] font-light mb-3"
+            >
+              Unable to Load Catalog
+            </h2>
+            <p className="text-xs sm:text-sm text-stone-500 max-w-md mb-6 leading-relaxed">
+              {productsError}
+            </p>
+            <button
+              type="button"
+              onClick={fetchProducts}
+              className="bg-[#2C2C2C] text-white text-[11px] uppercase tracking-[0.2em] px-8 py-3 font-semibold hover:bg-[#8B6F47] transition-colors"
+            >
+              Try Again
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-x-5 gap-y-10">
+            {filtered.map((product) => (
+              <ShopCard
+                key={product.id}
+                product={product}
+                isWishlisted={isProductWishlisted(wishlistItems, product.id)}
+                onToggleWishlist={handleToggleWishlist}
+                onAddToCart={handleAddToCart}
+                onClick={() => setSelectedProduct(product)}
+              />
+            ))}
 
-          {/* Coming Soon empty state */}
-          {filtered.length === 0 && (
-            <div className="col-span-full flex flex-col items-center justify-center py-32 text-center">
-              <div className="w-10 h-px bg-stone-300 mb-10 mx-auto" />
-              <p className="text-[9px] uppercase tracking-[0.35em] text-stone-400 font-semibold mb-4">
-                Coming Soon
-              </p>
-              <h2
-                style={{ ...headingFont, fontFamily: '"Cormorant Garamond", "Playfair Display", Georgia, serif' }}
-                className="text-3xl sm:text-4xl text-[#1a1a1a] font-light mb-4 leading-snug"
-              >
-                No Products Yet
-              </h2>
-              <p className="text-[13px] text-stone-400 font-light max-w-[280px] leading-relaxed">
-                We're curating something beautiful for this category. Check back soon.
-              </p>
-              <div className="w-10 h-px bg-stone-200 mt-10 mx-auto" />
-            </div>
-          )}
-        </div>
+            {/* Empty category / search state */}
+            {filtered.length === 0 && (
+              <div className="col-span-full flex flex-col items-center justify-center py-28 text-center">
+                <div className="w-10 h-px bg-stone-300 mb-8 mx-auto" />
+                <p className="text-[9px] uppercase tracking-[0.35em] text-stone-400 font-semibold mb-4">
+                  {searchQuery ? 'No Matches Found' : 'Coming Soon'}
+                </p>
+                <h2
+                  style={{ ...headingFont, fontFamily: '"Cormorant Garamond", "Playfair Display", Georgia, serif' }}
+                  className="text-3xl sm:text-4xl text-[#1a1a1a] font-light mb-4 leading-snug"
+                >
+                  {searchQuery ? `No results for "${searchQuery}"` : 'No Products Yet'}
+                </h2>
+                <p className="text-[13px] text-stone-400 font-light max-w-[300px] leading-relaxed mb-6">
+                  {searchQuery
+                    ? 'Try a different keyword or browse another collection.'
+                    : "We're curating something beautiful for this category. Check back soon."}
+                </p>
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => { setSearchQuery(''); setActiveCategory('New'); }}
+                    className="border border-stone-300 text-stone-700 text-[10px] uppercase tracking-[0.2em] px-6 py-2.5 font-semibold hover:bg-stone-100 transition-colors"
+                  >
+                    Reset Filters
+                  </button>
+                )}
+                <div className="w-10 h-px bg-stone-200 mt-8 mx-auto" />
+              </div>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* ── Wishlist Drawer ── */}
+      <WishlistDrawer
+        open={isWishlistOpen}
+        onClose={() => setIsWishlistOpen(false)}
+        items={wishlistItems}
+        onRemove={(id) => {
+          const removed = wishlistItems.find((i) => String(i.id) === String(id));
+          onRemoveFromWishlist(id);
+          if (removed) showToast(`${removed.name} removed from your wishlist`);
+        }}
+        onAddToCart={(product) => {
+          handleAddToCart(product);
+        }}
+        onExploreShop={() => setIsWishlistOpen(false)}
+        headingFont={headingFont}
+      />
 
       {/* ── Cart Drawer ── */}
       <CartDrawer
         open={isCartOpen}
         onClose={() => setIsCartOpen(false)}
         items={cartItems}
-        onRemove={handleRemoveFromCart}
-        onChangeQty={handleChangeQty}
+        onRemove={onRemoveFromCart}
+        onChangeQty={onChangeCartQty}
         onCheckout={() => {
           if (!session) {
             setIsCartOpen(false);
@@ -2123,9 +2245,12 @@ const ShopPage = ({
           items={cartItems}
           total={cartItems.reduce((s, i) => s + i.priceNaira * i.qty, 0)}
           onClose={() => setIsCheckoutOpen(false)}
-          onSuccess={() => {
-            setCartItems([]);
+          onOrderConfirmed={() => {
+            onClearCart();
+          }}
+          onViewOrders={() => {
             setIsCheckoutOpen(false);
+            setCurrentPage?.('profile');
           }}
           headingFont={headingFont}
           session={session}
@@ -2142,24 +2267,29 @@ const ShopPage = ({
           product={selectedProduct}
           onClose={() => setSelectedProduct(null)}
           onAddToCart={handleAddToCart}
-          isWishlisted={wishlist.has(selectedProduct.id)}
-          onToggleWishlist={handleToggleWishlist}
+          isWishlisted={isProductWishlisted(wishlistItems, selectedProduct.id)}
+          onToggleWishlist={() => handleToggleWishlist(selectedProduct)}
           headingFont={headingFont}
         />
       )}
 
-
       {/* ── Toast ── */}
-      {addedToast && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[110] bg-[#1a1a1a] text-white px-6 py-3.5 shadow-2xl text-sm font-light flex items-center gap-3">
-          <CheckCircle size={15} className="text-stone-400" />
-          <span><em className="not-italic font-medium">{addedToast}</em> added to cart</span>
-          <button
-            onClick={() => setIsCartOpen(true)}
-            className="ml-2 text-stone-300 hover:text-white underline text-xs tracking-wide"
-          >
-            View Cart
-          </button>
+      {toast && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[110] bg-[#1a1a1a] text-white px-6 py-3.5 shadow-2xl text-sm font-light flex items-center gap-3 max-w-[92vw]">
+          <CheckCircle size={15} className="text-stone-400 shrink-0" />
+          <span>{toast.message}</span>
+          {toast.actionLabel && toast.onAction && (
+            <button
+              type="button"
+              onClick={() => {
+                setToast(null);
+                toast.onAction?.();
+              }}
+              className="ml-2 text-stone-300 hover:text-white underline text-xs tracking-wide shrink-0"
+            >
+              {toast.actionLabel}
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -2191,7 +2321,8 @@ const CheckoutModal = ({
   items,
   total,
   onClose,
-  onSuccess,
+  onOrderConfirmed,
+  onViewOrders,
   headingFont,
   session,
   onOpenAuth,
@@ -2199,7 +2330,8 @@ const CheckoutModal = ({
   items: CartItem[];
   total: number;
   onClose: () => void;
-  onSuccess: () => void;
+  onOrderConfirmed: () => void;
+  onViewOrders?: () => void;
   headingFont: React.CSSProperties;
   session?: any;
   onOpenAuth?: () => void;
@@ -2210,23 +2342,104 @@ const CheckoutModal = ({
   const [checkoutStep, setCheckoutStep] = useState<'form' | 'processing' | 'success' | 'error'>('form');
   const [errorMessage, setErrorMessage] = useState('');
   const [cancelMessage, setCancelMessage] = useState('');
+  const [confirmedOrder, setConfirmedOrder] = useState<{
+    orderId: string;
+    reference: string;
+    totalAmount: number;
+  } | null>(null);
+  const [pendingVerificationRef, setPendingVerificationRef] = useState<string | null>(null);
+  const [isRetryingVerify, setIsRetryingVerify] = useState(false);
+
+  // Stable idempotency key for this checkout attempt so retries reuse the same pending order
+  const idempotencyKeyRef = useRef<string>(createCheckoutIdempotencyKey());
+  const attemptSignatureRef = useRef<string>('');
+
+  const getAttemptSignature = () =>
+    JSON.stringify({
+      items: items.map((i) => [String(i.id), i.qty]),
+      deliveryAddress: deliveryAddress.trim(),
+      phoneNumber: phoneNumber.trim(),
+    });
 
   const authDecision = getCheckoutAuthDecision({
     hasSession: Boolean(session),
     guestCheckoutAllowed: true,
   });
 
+  const verifyPaymentReference = async (reference: string, fallbackOrderId?: string, fallbackTotal?: number) => {
+    setIsRetryingVerify(true);
+    setErrorMessage('');
+    try {
+      const { data: { session: verifySession } } = await supabase.auth.getSession();
+      if (!verifySession?.access_token) {
+        setPendingVerificationRef(reference);
+        setCheckoutStep('error');
+        setErrorMessage(
+          `Your session expired before verification completed. Please sign in again or contact support with reference: ${reference}`
+        );
+        return;
+      }
+
+      const verifyRes = await fetch(
+        `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/verify-payment`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${verifySession.access_token}`,
+            apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+          },
+          body: JSON.stringify({ reference }),
+        }
+      );
+
+      const verifyData = await verifyRes.json().catch(() => ({}));
+
+      if (!verifyRes.ok || !verifyData.success) {
+        setPendingVerificationRef(reference);
+        setCheckoutStep('error');
+        setErrorMessage(
+          verifyData.error ||
+            `Payment could not be verified yet. You can retry verification or contact support with reference: ${reference}`
+        );
+        return;
+      }
+
+      setPendingVerificationRef(null);
+      setConfirmedOrder({
+        orderId: verifyData.order_id || fallbackOrderId || '',
+        reference,
+        totalAmount: fallbackTotal ?? total,
+      });
+      setCheckoutStep('success');
+      onOrderConfirmed();
+    } catch (verifyErr: any) {
+      setPendingVerificationRef(reference);
+      setCheckoutStep('error');
+      const isNetworkIssue =
+        verifyErr instanceof TypeError || /network|fetch|offline/i.test(String(verifyErr?.message || ''));
+      setErrorMessage(
+        isNetworkIssue
+          ? `Network connection interrupted while verifying payment (Ref: ${reference}). Tap "Retry Verification" once your connection is back.`
+          : `Verification request failed: ${verifyErr?.message || 'Unknown error'} (Ref: ${reference})`
+      );
+    } finally {
+      setIsRetryingVerify(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setIsSubmitting(true);
     setErrorMessage('');
     setCancelMessage('');
 
     try {
       // ── 1. Get current session ────────────────────────────────────
-      const { data: { session } } = await supabase.auth.getSession();
-      if (!session) {
-        setErrorMessage('You must be logged in to checkout. Please refresh and try again.');
+      const { data: { session: currentSession } } = await supabase.auth.getSession();
+      if (!currentSession) {
+        setErrorMessage('You must be logged in to checkout. Please sign in and try again.');
         setIsSubmitting(false);
         return;
       }
@@ -2239,20 +2452,27 @@ const CheckoutModal = ({
         return;
       }
 
-      if (!window.PaystackPop) {
+      if (!window.PaystackPop || typeof window.PaystackPop.setup !== 'function') {
         setErrorMessage('Paystack could not be loaded. Check your internet connection and try again.');
         setIsSubmitting(false);
         return;
       }
 
-      // ── 3. Create authoritative pending order server-side ─────────
+      // Rotate idempotency key only if cart/address/phone changed
+      const sig = getAttemptSignature();
+      if (attemptSignatureRef.current && attemptSignatureRef.current !== sig) {
+        idempotencyKeyRef.current = createCheckoutIdempotencyKey();
+      }
+      attemptSignatureRef.current = sig;
+
+      // ── 3. Create (or idempotently reuse) pending order server-side ─
       const createRes = await fetch(
         `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/create-order`,
         {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${session.access_token}`,
+            Authorization: `Bearer ${currentSession.access_token}`,
             apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
           },
           body: JSON.stringify(
@@ -2260,6 +2480,7 @@ const CheckoutModal = ({
               items,
               deliveryAddress,
               phoneNumber,
+              idempotencyKey: idempotencyKeyRef.current,
             })
           ),
         }
@@ -2267,10 +2488,22 @@ const CheckoutModal = ({
 
       const orderData = (await createRes.json().catch(() => ({}))) as Partial<CreateOrderResponse> & {
         error?: string;
+        already_paid?: boolean;
       };
 
+      if (createRes.status === 409 && orderData.already_paid && orderData.reference) {
+        setConfirmedOrder({
+          orderId: orderData.order_id || '',
+          reference: orderData.reference,
+          totalAmount: total,
+        });
+        setCheckoutStep('success');
+        onOrderConfirmed();
+        return;
+      }
+
       if (!createRes.ok || !orderData.reference || !orderData.amount_kobo) {
-        setErrorMessage(orderData.error || 'Failed to create order. Please try again.');
+        setErrorMessage(orderData.error || 'Failed to initialize order. Please try again.');
         setIsSubmitting(false);
         return;
       }
@@ -2278,67 +2511,50 @@ const CheckoutModal = ({
       // ── 4. Open Paystack inline popup with server-authorized total ─
       setCheckoutStep('processing');
 
-      const handler = window.PaystackPop.setup({
-        key: paystackConfig.publicKey,
-        email: session.user.email!,
-        amount: orderData.amount_kobo,
-        currency: orderData.currency || 'NGN',
-        ref: orderData.reference,
-        metadata: {
-          order_id: orderData.order_id,
-          order_reference: orderData.reference,
-        },
+      try {
+        const handler = window.PaystackPop.setup({
+          key: paystackConfig.publicKey,
+          email: currentSession.user.email!,
+          amount: orderData.amount_kobo,
+          currency: orderData.currency || 'NGN',
+          ref: orderData.reference,
+          metadata: {
+            order_id: orderData.order_id,
+            order_reference: orderData.reference,
+          },
 
-        onClose: () => {
-          // User closed popup without paying
-          setCheckoutStep('form');
-          setCancelMessage('Payment cancelled — your cart is still saved.');
-          setIsSubmitting(false);
-        },
+          onClose: () => {
+            // User closed popup without completing payment
+            setCheckoutStep('form');
+            setCancelMessage('Payment cancelled — your cart is still saved. You can retry whenever you are ready.');
+            setIsSubmitting(false);
+          },
 
-        callback: async (response) => {
-          // Paystack popup closed after apparent payment — now verify server-side
-          try {
-            const { data: { session: verifySession } } = await supabase.auth.getSession();
-            const verifyRes = await fetch(
-              `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/verify-payment`,
-              {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${verifySession?.access_token}`,
-                  apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
-                },
-                body: JSON.stringify({ reference: response.reference }),
-              }
+          callback: (response) => {
+            void verifyPaymentReference(
+              response.reference,
+              orderData.order_id,
+              orderData.total_amount ?? total,
             );
+          },
+        });
 
-            const verifyData = await verifyRes.json();
-
-            if (!verifyRes.ok || !verifyData.success) {
-              setCheckoutStep('error');
-              setErrorMessage(
-                verifyData.error ||
-                'Payment could not be verified. Contact support with ref: ' + response.reference
-              );
-              return;
-            }
-
-            // Payment confirmed server-side
-            setCheckoutStep('success');
-            setTimeout(() => {
-              onSuccess();
-            }, 2500);
-          } catch (verifyErr: any) {
-            setCheckoutStep('error');
-            setErrorMessage('Verification request failed: ' + (verifyErr?.message || 'Unknown error'));
-          }
-        },
-      });
-
-      handler.openIframe();
+        handler.openIframe();
+      } catch (initErr: any) {
+        setCheckoutStep('form');
+        setErrorMessage(
+          initErr?.message || 'Unable to launch the Paystack payment window. Please try again.'
+        );
+        setIsSubmitting(false);
+      }
     } catch (err: any) {
-      setErrorMessage(err.message || 'An unexpected error occurred.');
+      const isNetworkIssue =
+        err instanceof TypeError || /network|fetch|offline/i.test(String(err?.message || ''));
+      setErrorMessage(
+        isNetworkIssue
+          ? 'Network error while connecting to checkout. Please check your internet connection and try again.'
+          : err?.message || 'An unexpected error occurred.'
+      );
       setIsSubmitting(false);
       setCheckoutStep('form');
     }
@@ -2391,15 +2607,56 @@ const CheckoutModal = ({
 
         {/* ── SUCCESS STATE ── */}
         {checkoutStep === 'success' && (
-          <div className="px-6 py-16 flex flex-col items-center text-center gap-4">
-            <div className="w-16 h-16 rounded-full bg-emerald-50 border border-emerald-200 flex items-center justify-center mb-2">
+          <div className="px-6 py-10 flex flex-col items-center text-center gap-4">
+            <div className="w-16 h-16 rounded-full bg-emerald-50 border border-emerald-200 flex items-center justify-center mb-1">
               <CheckCircle size={32} className="text-emerald-600" />
             </div>
             <h3 style={headingFont} className="text-2xl text-[#2C2C2C]">Payment Confirmed</h3>
             <p className="text-stone-500 text-sm leading-relaxed max-w-sm">
-              Thank you for your order. We'll be in touch shortly to arrange delivery.
+              Thank you for your order. We&apos;ll be in touch shortly to arrange delivery.
             </p>
-            <div className="w-8 h-px bg-stone-200 mt-2" />
+            {confirmedOrder && (
+              <div className="w-full bg-[#FAF9F7] border border-stone-200 p-4 text-left space-y-2 text-xs my-2">
+                {confirmedOrder.orderId && (
+                  <div className="flex justify-between gap-2 border-b border-stone-200 pb-2">
+                    <span className="text-stone-500">Order ID</span>
+                    <span className="font-mono font-semibold text-stone-800">
+                      #{confirmedOrder.orderId.slice(0, 8).toUpperCase()}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between gap-2 border-b border-stone-200 pb-2">
+                  <span className="text-stone-500">Payment Reference</span>
+                  <span className="font-mono font-semibold text-stone-800 break-all text-right">
+                    {confirmedOrder.reference}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2 pt-0.5">
+                  <span className="text-stone-500">Amount Paid</span>
+                  <span className="font-semibold text-emerald-700">
+                    {formatNaira(confirmedOrder.totalAmount)}
+                  </span>
+                </div>
+              </div>
+            )}
+            <div className="flex flex-col sm:flex-row gap-3 w-full pt-2">
+              {onViewOrders && (
+                <button
+                  type="button"
+                  onClick={onViewOrders}
+                  className="flex-1 bg-[#2C2C2C] text-white py-3 text-[11px] uppercase tracking-[0.18em] font-semibold hover:bg-[#8B6F47] transition-colors"
+                >
+                  View Order History
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex-1 border border-stone-300 text-stone-700 py-3 text-[11px] uppercase tracking-[0.18em] font-semibold hover:bg-stone-100 transition-colors"
+              >
+                Continue Shopping
+              </button>
+            </div>
           </div>
         )}
 
@@ -2413,12 +2670,35 @@ const CheckoutModal = ({
             <p className="text-rose-700 text-sm leading-relaxed max-w-sm bg-rose-50 border border-rose-200 px-4 py-3">
               {errorMessage}
             </p>
-            <button
-              onClick={onClose}
-              className="mt-2 px-8 py-3 border border-stone-300 text-stone-700 text-[11px] uppercase tracking-wider font-semibold hover:bg-stone-100 transition-colors"
-            >
-              Close
-            </button>
+            <div className="flex flex-wrap justify-center gap-3 mt-2">
+              {pendingVerificationRef && (
+                <button
+                  type="button"
+                  disabled={isRetryingVerify}
+                  onClick={() => void verifyPaymentReference(pendingVerificationRef)}
+                  className="px-6 py-3 bg-[#2C2C2C] text-white text-[11px] uppercase tracking-wider font-semibold hover:bg-[#8B6F47] transition-colors disabled:opacity-60"
+                >
+                  {isRetryingVerify ? 'Verifying…' : 'Retry Verification'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setCheckoutStep('form');
+                  setIsSubmitting(false);
+                }}
+                className="px-6 py-3 border border-stone-300 text-stone-700 text-[11px] uppercase tracking-wider font-semibold hover:bg-stone-100 transition-colors"
+              >
+                Back to Checkout
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-6 py-3 border border-stone-200 text-stone-500 text-[11px] uppercase tracking-wider font-semibold hover:bg-stone-50 transition-colors"
+              >
+                Close
+              </button>
+            </div>
           </div>
         )}
 
@@ -2562,6 +2842,9 @@ const AuthPage = ({
   onLogout,
   isPasswordRecovery = false,
   onRecoveryComplete,
+  wishlistItems = [],
+  onRemoveFromWishlist,
+  onAddToCart,
 }: {
   headingFont: React.CSSProperties;
   setCurrentPage: (page: string) => void;
@@ -2570,6 +2853,9 @@ const AuthPage = ({
   onLogout?: () => void;
   isPasswordRecovery?: boolean;
   onRecoveryComplete?: () => void;
+  wishlistItems?: StoredShopProduct[];
+  onRemoveFromWishlist?: (id: string | number) => void;
+  onAddToCart?: (product: StoredShopProduct) => void;
 }) => {
   const [mode, setMode] = useState<'signup' | 'signin' | 'forgot_password'>('signin');
   const [fullName, setFullName] = useState('');
@@ -2778,60 +3064,18 @@ const AuthPage = ({
     );
   }
 
-  // If user is already authenticated, show their Account details
+  // If user is already authenticated, show the complete Customer Profile area
   if (session) {
-    const user = session.user;
-    const name = user.user_metadata?.full_name || 'Valued Client';
-    const userEmail = user.email || '';
-    const createdDate = user.created_at ? new Date(user.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : 'Recent';
-
     return (
-      <div className="w-full bg-[#FAF9F7] min-h-[80vh] flex items-center justify-center py-16 px-4">
-        <div className="max-w-md w-full bg-white border border-stone-200 shadow-xl p-8 sm:p-10 text-center">
-          <div className="w-16 h-16 bg-[#FAF9F7] border border-[#8B6F47]/30 text-[#8B6F47] rounded-full flex items-center justify-center mx-auto mb-4">
-            <User size={28} />
-          </div>
-          <p className="text-[10px] tracking-[0.25em] uppercase font-bold text-[#8B6F47] mb-1">
-            Vizid Account
-          </p>
-          <h1 style={headingFont} className="text-3xl sm:text-4xl text-[#2C2C2C] font-light mb-2">
-            Welcome, {name.split(' ')[0]}
-          </h1>
-          <p className="text-xs text-stone-500 mb-6">
-            You are currently signed in to your personal Vizid account.
-          </p>
-
-          <div className="bg-[#FAF9F7] border border-stone-200 p-4 text-left space-y-2 mb-6 text-xs">
-            <div className="flex justify-between border-b border-stone-200 pb-2">
-              <span className="text-stone-500">Name</span>
-              <span className="font-semibold text-stone-800">{name}</span>
-            </div>
-            <div className="flex justify-between border-b border-stone-200 pb-2">
-              <span className="text-stone-500">Email</span>
-              <span className="font-semibold text-stone-800 truncate max-w-[200px]">{userEmail}</span>
-            </div>
-            <div className="flex justify-between pt-1">
-              <span className="text-stone-500">Member Since</span>
-              <span className="font-semibold text-stone-800">{createdDate}</span>
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-3">
-            <button
-              onClick={() => setCurrentPage('shop')}
-              className="w-full bg-[#2C2C2C] text-white text-[11px] uppercase tracking-[0.2em] py-3.5 font-semibold hover:bg-[#8B6F47] transition-colors shadow-md"
-            >
-              Continue to Shop
-            </button>
-            <button
-              onClick={onLogout}
-              className="w-full border border-stone-300 text-stone-700 text-[11px] uppercase tracking-[0.2em] py-3 font-semibold hover:bg-stone-50 hover:text-rose-600 transition-colors"
-            >
-              Sign Out
-            </button>
-          </div>
-        </div>
-      </div>
+      <CustomerProfile
+        session={session}
+        headingFont={headingFont}
+        setCurrentPage={setCurrentPage}
+        onLogout={onLogout}
+        wishlistItems={wishlistItems}
+        onRemoveFromWishlist={(id) => onRemoveFromWishlist?.(id)}
+        onAddToCart={(product) => onAddToCart?.(product)}
+      />
     );
   }
 
@@ -3184,38 +3428,6 @@ const AuthPage = ({
 
 
 const PortfolioPage = ({ headingFont }: { headingFont: React.CSSProperties; }) => {
-  useIsomorphicLayoutEffect(() => {
-    let cancelled = false;
-    let ctx: { revert: () => void } | undefined;
-
-    const initializeAnimations = async () => {
-      try {
-        const [{ default: gsap }, { ScrollTrigger }] = await Promise.all([
-          import('gsap'),
-          import('gsap/ScrollTrigger'),
-        ]);
-
-        if (cancelled) return;
-        gsap.registerPlugin(ScrollTrigger);
-
-        ctx = gsap.context(() => {
-          const elements = document.querySelectorAll('.reveal-up');
-          elements.forEach((el) => {
-            gsap.fromTo(el, { y: 60, opacity: 0 }, { y: 0, opacity: 1, duration: 1, ease: 'power3.out', scrollTrigger: { trigger: el, start: 'top 85%' } });
-          });
-        });
-      } catch {
-        // Portfolio reveal animation is optional and safely deferred.
-      }
-    };
-
-    void initializeAnimations();
-
-    return () => {
-      cancelled = true;
-      ctx?.revert();
-    };
-  }, []);
 
   const projects = [
     { title: 'Crestview Residence', img: 'https://images.unsplash.com/photo-1618221195710-dd6b41faaea6?auto=format&fit=crop&q=80&w=1200', type: 'full' },
@@ -3312,39 +3524,6 @@ const PortfolioPage = ({ headingFont }: { headingFont: React.CSSProperties; }) =
 
 const AboutPage = ({ headingFont, setCurrentPage }: { headingFont: React.CSSProperties; setCurrentPage: (page: string) => void }) => {
   const [expandedMember, setExpandedMember] = useState<number | null>(0);
-
-  useIsomorphicLayoutEffect(() => {
-    let cancelled = false;
-    let ctx: { revert: () => void } | undefined;
-
-    const initializeAnimations = async () => {
-      try {
-        const [{ default: gsap }, { ScrollTrigger }] = await Promise.all([
-          import('gsap'),
-          import('gsap/ScrollTrigger'),
-        ]);
-
-        if (cancelled) return;
-        gsap.registerPlugin(ScrollTrigger);
-
-        ctx = gsap.context(() => {
-          const elements = document.querySelectorAll('.reveal-up');
-          elements.forEach((el) => {
-            gsap.fromTo(el, { y: 50, opacity: 0 }, { y: 0, opacity: 1, duration: 1, ease: 'power3.out', scrollTrigger: { trigger: el, start: 'top 85%' } });
-          });
-        });
-      } catch {
-        // About reveal animation is optional and safely deferred.
-      }
-    };
-
-    void initializeAnimations();
-
-    return () => {
-      cancelled = true;
-      ctx?.revert();
-    };
-  }, []);
 
   const team = [
     {
@@ -3600,6 +3779,64 @@ export default function App() {
   const [selectedReadCategory, setSelectedReadCategory] = useState<string>('all');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [session, setSession] = useState<any>(null);
+  const [cartItems, setCartItems] = useState<StoredCartItem[]>(() => loadCart(null));
+  const [wishlistItems, setWishlistItems] = useState<StoredShopProduct[]>(() => loadWishlist(null));
+  const activeUserIdRef = useRef<string | null>(null);
+  const cartRef = useRef<StoredCartItem[]>(cartItems);
+  const wishlistRef = useRef<StoredShopProduct[]>(wishlistItems);
+
+  useEffect(() => {
+    cartRef.current = cartItems;
+    saveCart(cartItems, activeUserIdRef.current);
+  }, [cartItems]);
+
+  useEffect(() => {
+    wishlistRef.current = wishlistItems;
+    saveWishlist(wishlistItems, activeUserIdRef.current);
+  }, [wishlistItems]);
+
+  const syncShopStoreForSession = (nextSession: any) => {
+    const nextUserId: string | null = nextSession?.user?.id || null;
+    if (nextUserId === activeUserIdRef.current) return;
+    const reconciled = reconcileShopStateOnAuthChange({
+      previousUserId: activeUserIdRef.current,
+      nextUserId,
+      currentCart: cartRef.current,
+      currentWishlist: wishlistRef.current,
+    });
+    activeUserIdRef.current = nextUserId;
+    cartRef.current = reconciled.cart;
+    wishlistRef.current = reconciled.wishlist;
+    setCartItems(reconciled.cart);
+    setWishlistItems(reconciled.wishlist);
+  };
+
+  const handleStoreAddToCart = (product: StoredShopProduct) => {
+    setCartItems((prev) => addCartItem(prev, product));
+  };
+
+  const handleStoreRemoveFromCart = (id: string | number) => {
+    setCartItems((prev) => removeCartItem(prev, id));
+  };
+
+  const handleStoreChangeCartQty = (id: string | number, delta: number) => {
+    setCartItems((prev) => updateCartQty(prev, id, delta));
+  };
+
+  const handleStoreClearCart = () => {
+    setCartItems([]);
+  };
+
+  const handleStoreToggleWishlist = (product: StoredShopProduct): boolean => {
+    const { next, added } = toggleWishlistItem(wishlistRef.current, product);
+    wishlistRef.current = next;
+    setWishlistItems(next);
+    return added;
+  };
+
+  const handleStoreRemoveFromWishlist = (id: string | number) => {
+    setWishlistItems((prev) => removeWishlistItem(prev, id));
+  };
   const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     const hash = window.location.hash || '';
@@ -3607,7 +3844,7 @@ export default function App() {
     return hash.includes('type=recovery') || search.includes('type=recovery');
   });
   const isRecoveryRef = useRef(isPasswordRecovery);
-  const lenisRef = useRef<any>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     isRecoveryRef.current = isPasswordRecovery;
@@ -3661,6 +3898,7 @@ export default function App() {
 
     supabase.auth.getSession().then(({ data: { session } }) => {
       setSession(session);
+      syncShopStoreForSession(session);
       if (session && !isRecoveryRef.current && (currentPage === 'auth' || currentPage === 'signup')) {
         setCurrentPage('shop');
       }
@@ -3668,6 +3906,7 @@ export default function App() {
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       setSession(session);
+      syncShopStoreForSession(session);
       if (event === 'PASSWORD_RECOVERY') {
         isRecoveryRef.current = true;
         setIsPasswordRecovery(true);
@@ -3697,74 +3936,20 @@ export default function App() {
   const handleLogout = async () => {
     try {
       await supabase.auth.signOut();
+      syncShopStoreForSession(null);
       setSession(null);
     } catch {
       // Logout failures are handled by the UI and session refresh flow.
     }
   };
 
-  useLayoutEffect(() => {
-    const prefersReducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (prefersReducedMotion) {
-      return;
-    }
-
-    let isCancelled = false;
-    let rafId: number | undefined;
-    let lenisInstance: any = null;
-
-    const initializeSmoothScroll = async () => {
-      try {
-        const { gsap, ScrollTrigger } = await loadAnimationDependencies();
-        if (isCancelled) {
-          return;
-        }
-
-        const { default: Lenis } = await import('lenis');
-        const lenis = new Lenis({
-          duration: 1.2,
-          easing: (t: number) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
-        });
-
-        lenisInstance = lenis;
-        lenisRef.current = lenis;
-        lenis.on('scroll', ScrollTrigger.update);
-
-        const updateLenis = (time: number) => {
-          lenis.raf(time);
-          rafId = requestAnimationFrame(updateLenis);
-        };
-        rafId = requestAnimationFrame(updateLenis);
-
-        gsap.ticker.lagSmoothing(0);
-      } catch {
-        // Non-critical motion setup is intentionally deferred.
-      }
-    };
-
-    void initializeSmoothScroll();
-
-    return () => {
-      isCancelled = true;
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-      }
-      lenisInstance?.destroy();
-      lenisRef.current = null;
-    };
-  }, []);
-
+  // Native instant scroll-to-top on page navigation (no Lenis hijacking or ScrollTrigger reflow)
   useIsomorphicLayoutEffect(() => {
-    if (lenisRef.current) {
-      lenisRef.current.scrollTo(0, { immediate: true });
-    } else {
-      window.scrollTo(0, 0);
-    }
-
-    void import('gsap/ScrollTrigger').then(({ ScrollTrigger }) => {
-      ScrollTrigger.refresh();
-    });
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }, [currentPage]);
+
+  // GPU-composited IntersectionObserver reveals for `.reveal-up` elements
+  useRevealOnScroll(mainRef, currentPage);
 
   const headingFont = { fontFamily: "'Cormorant Garamond', serif" };
   const bodyFont = { fontFamily: "'Montserrat', sans-serif" };
@@ -3786,6 +3971,14 @@ export default function App() {
             setCurrentPage={setCurrentPage}
             session={session}
             onLogout={handleLogout}
+            cartItems={cartItems}
+            wishlistItems={wishlistItems}
+            onAddToCart={handleStoreAddToCart}
+            onRemoveFromCart={handleStoreRemoveFromCart}
+            onChangeCartQty={handleStoreChangeCartQty}
+            onClearCart={handleStoreClearCart}
+            onToggleWishlist={handleStoreToggleWishlist}
+            onRemoveFromWishlist={handleStoreRemoveFromWishlist}
           />
         );
       case 'portfolio':
@@ -3812,6 +4005,9 @@ export default function App() {
             session={session}
             onLogout={handleLogout}
             isPasswordRecovery={isPasswordRecovery}
+            wishlistItems={wishlistItems}
+            onRemoveFromWishlist={handleStoreRemoveFromWishlist}
+            onAddToCart={handleStoreAddToCart}
             onRecoveryComplete={() => {
               isRecoveryRef.current = false;
               setIsPasswordRecovery(false);
@@ -3828,7 +4024,7 @@ export default function App() {
   };
 
   return (
-    <div style={bodyFont} className="min-h-screen bg-[#F9F9F8] text-[#2C2C2C] flex flex-col w-full overflow-x-hidden">
+    <div style={bodyFont} className="min-h-screen bg-[#F9F9F8] text-[#2C2C2C] flex flex-col w-full overflow-x-clip">
       <Header
         currentPage={currentPage}
         setCurrentPage={setCurrentPage}
@@ -3840,8 +4036,16 @@ export default function App() {
         session={session}
         onLogout={handleLogout}
       />
-      <main className="flex-grow w-full">
-        {renderPage()}
+      <main ref={mainRef} key={currentPage} className="flex-grow w-full">
+        <Suspense
+          fallback={
+            <div className="min-h-[60vh] flex items-center justify-center">
+              <div className="w-7 h-7 border-2 border-stone-200 border-t-[#8B6F47] rounded-full animate-spin" />
+            </div>
+          }
+        >
+          {renderPage()}
+        </Suspense>
       </main>
       <Footer headingFont={headingFont} setCurrentPage={setCurrentPage} setSelectedService={setSelectedService} />
     </div>

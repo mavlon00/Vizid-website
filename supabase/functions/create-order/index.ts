@@ -3,7 +3,10 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { preflight, json } from '../_shared/http.ts';
 import {
   OrderValidationError,
+  REVENUE_STATUSES,
+  OrderStatus,
   generateReference,
+  generateIdempotentReference,
   parseCreateOrderPayload,
   priceOrder,
   toKobo,
@@ -68,8 +71,53 @@ serve(async (req) => {
       return json(req, { error: 'Order total must be greater than zero' }, 400);
     }
 
-    // ── 5. Create pending order via service role ──────────────────
-    const reference = generateReference();
+    // ── 5. Idempotency check & pending order creation ─────────────
+    const reference = payload.idempotency_key
+      ? await generateIdempotentReference(user.id, payload.idempotency_key)
+      : generateReference();
+
+    if (payload.idempotency_key) {
+      const { data: existingOrder } = await supabaseAdmin
+        .from('orders')
+        .select('id, user_id, paystack_reference, total_amount, status, items')
+        .eq('paystack_reference', reference)
+        .eq('user_id', user.id)
+        .maybeSingle();
+
+      if (existingOrder) {
+        if (REVENUE_STATUSES.includes(existingOrder.status as OrderStatus)) {
+          return json(
+            req,
+            {
+              error: 'This order has already been paid.',
+              already_paid: true,
+              order_id: existingOrder.id,
+              reference: existingOrder.paystack_reference,
+            },
+            409,
+          );
+        }
+
+        if (
+          existingOrder.status === 'pending' &&
+          toKobo(Number(existingOrder.total_amount)) === amountKobo
+        ) {
+          return json(
+            req,
+            {
+              order_id: existingOrder.id,
+              reference: existingOrder.paystack_reference,
+              total_amount: Number(existingOrder.total_amount),
+              amount_kobo: amountKobo,
+              currency: 'NGN',
+              items: existingOrder.items || canonicalItems,
+              reused: true,
+            },
+            200,
+          );
+        }
+      }
+    }
 
     const { data: createdOrder, error: insertError } = await supabaseAdmin
       .from('orders')

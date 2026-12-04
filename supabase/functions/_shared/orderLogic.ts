@@ -50,6 +50,7 @@ export interface CreateOrderPayload {
   items: RequestedItem[];
   delivery_address: string;
   phone_number: string;
+  idempotency_key?: string;
 }
 
 /** Validate and normalise the untrusted create-order request body. */
@@ -86,10 +87,19 @@ export function parseCreateOrderPayload(body: unknown): CreateOrderPayload {
     throw new OrderValidationError('Please enter a valid phone number');
   }
 
+  let idempotency_key: string | undefined;
+  if (b.idempotency_key !== undefined && b.idempotency_key !== null && b.idempotency_key !== '') {
+    if (typeof b.idempotency_key !== 'string' || !/^[A-Za-z0-9_-]{8,80}$/.test(b.idempotency_key.trim())) {
+      throw new OrderValidationError('Invalid checkout idempotency key');
+    }
+    idempotency_key = b.idempotency_key.trim();
+  }
+
   return {
     items: [...merged].map(([product_id, quantity]) => ({ product_id, quantity })),
     delivery_address: (b.delivery_address as string).trim(),
     phone_number: phone,
+    ...(idempotency_key ? { idempotency_key } : {}),
   };
 }
 
@@ -164,4 +174,22 @@ export function generateReference(): string {
   crypto.getRandomValues(bytes);
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
   return `VIZID-${Date.now()}-${hex}`;
+}
+
+/**
+ * Derive a deterministic payment reference for a (user, idempotencyKey) pair
+ * so retried checkout submissions reuse the same pending order rather than creating duplicates.
+ */
+export async function generateIdempotentReference(
+  userId: string,
+  idempotencyKey: string,
+): Promise<string> {
+  const data = new TextEncoder().encode(`${userId}:${idempotencyKey}`);
+  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+  const hex = Array.from(new Uint8Array(hashBuffer).slice(0, 12), (b) =>
+    b.toString(16).padStart(2, '0'),
+  )
+    .join('')
+    .toUpperCase();
+  return `VIZID-IDEM-${hex}`;
 }

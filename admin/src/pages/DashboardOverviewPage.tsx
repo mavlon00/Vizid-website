@@ -24,7 +24,7 @@ import { Skeleton } from '../components/common/Skeleton';
 
 export const DashboardOverviewPage: React.FC = () => {
   const { products, isLoading: isLoadingProducts, addProduct } = useProducts();
-  const { orders, isLoading: isLoadingOrders, updateOrderStatus } = useOrders();
+  const { orders, isLoading: isLoadingOrders, realtimeStatus, refetch: refetchOrders, updateOrderStatus } = useOrders();
   const { showSuccess, showError } = useToast();
   const navigate = useNavigate();
 
@@ -46,6 +46,7 @@ export const DashboardOverviewPage: React.FC = () => {
       totalOrders: metrics.totalOrders,
       pendingOrders: metrics.pendingOrders,
       paidOrdersCount: metrics.recognizedOrderCount,
+      fulfillmentSummary: `${metrics.processingOrders} processing · ${metrics.shippedOrders} shipped · ${metrics.deliveredOrders} delivered`,
       totalRevenue: metrics.totalRevenue,
       recentOrders,
     };
@@ -128,7 +129,7 @@ export const DashboardOverviewPage: React.FC = () => {
             <StatCard
               title="Total Orders"
               value={stats.totalOrders}
-              subtitle={`${stats.paidOrdersCount} paid orders`}
+              subtitle={`${stats.paidOrdersCount} recognized · ${stats.fulfillmentSummary}`}
               icon={<ShoppingBag className="w-6 h-6" />}
               iconBg="bg-blue-500/15"
               iconColor="text-blue-400"
@@ -159,7 +160,29 @@ export const DashboardOverviewPage: React.FC = () => {
         <div className="lg:col-span-2 glass-card rounded-2xl overflow-hidden flex flex-col">
           <div className="p-6 border-b border-white/10 flex items-center justify-between bg-black/40">
             <div>
-              <h3 className="font-serif font-bold text-white text-xl">Recent Orders</h3>
+              <h3 className="font-serif font-bold text-white text-xl flex items-center gap-2.5">
+                <span>Recent Orders</span>
+                <span
+                  className={`text-[10px] font-sans font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
+                    realtimeStatus === 'connected'
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                      : realtimeStatus === 'error'
+                      ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                      : 'bg-white/5 text-stone-400 border-white/10'
+                  }`}
+                >
+                  {realtimeStatus === 'connected' ? 'Live' : realtimeStatus === 'error' ? 'Offline' : 'Syncing'}
+                </span>
+                {realtimeStatus === 'error' && (
+                  <button
+                    type="button"
+                    onClick={() => void refetchOrders()}
+                    className="text-[10px] font-sans underline text-[#D4AF37] hover:text-[#F4E0A5]"
+                  >
+                    Refresh
+                  </button>
+                )}
+              </h3>
               <p className="text-xs text-stone-300">Last 5 customer orders received</p>
             </div>
             <button

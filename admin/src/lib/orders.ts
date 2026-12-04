@@ -101,6 +101,10 @@ export function computeRevenueMetrics(orders: Order[]): {
   totalOrders: number;
   pendingOrders: number;
   recognizedOrderCount: number;
+  processingOrders: number;
+  shippedOrders: number;
+  deliveredOrders: number;
+  cancelledOrFailedOrders: number;
   totalRevenue: number;
 } {
   const uniqueById = new Map<string, Order>();
@@ -113,13 +117,20 @@ export function computeRevenueMetrics(orders: Order[]): {
   const deduped = Array.from(uniqueById.values());
   let pendingOrders = 0;
   let recognizedOrderCount = 0;
+  let processingOrders = 0;
+  let shippedOrders = 0;
+  let deliveredOrders = 0;
+  let cancelledOrFailedOrders = 0;
   let totalRevenue = 0;
 
   for (const order of deduped) {
     const status = (order.status || '').toLowerCase();
-    if (status === 'pending') {
-      pendingOrders += 1;
-    }
+    if (status === 'pending') pendingOrders += 1;
+    if (status === 'processing') processingOrders += 1;
+    if (status === 'shipped') shippedOrders += 1;
+    if (status === 'delivered') deliveredOrders += 1;
+    if (status === 'cancelled' || status === 'failed') cancelledOrFailedOrders += 1;
+
     if (REVENUE_STATUS_SET.has(status)) {
       recognizedOrderCount += 1;
       const amount = Number(order.total_amount);
@@ -133,6 +144,10 @@ export function computeRevenueMetrics(orders: Order[]): {
     totalOrders: deduped.length,
     pendingOrders,
     recognizedOrderCount,
+    processingOrders,
+    shippedOrders,
+    deliveredOrders,
+    cancelledOrFailedOrders,
     totalRevenue,
   };
 }

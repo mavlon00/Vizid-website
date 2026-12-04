@@ -3,10 +3,13 @@ import { supabase } from '../lib/supabase';
 import { Order, OrderStatus } from '../types';
 import { normalizeOrder } from '../lib/orders';
 
+export type RealtimeStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
+
 export const useOrders = () => {
   const [orders, setOrders] = useState<Order[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('connecting');
 
   const fetchOrders = useCallback(async () => {
     setIsLoading(true);
@@ -56,7 +59,15 @@ export const useOrders = () => {
           }
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          setRealtimeStatus('connected');
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setRealtimeStatus('error');
+        } else if (status === 'CLOSED') {
+          setRealtimeStatus('disconnected');
+        }
+      });
 
     return () => {
       supabase.removeChannel(ordersChannel);
@@ -98,6 +109,7 @@ export const useOrders = () => {
     orders,
     isLoading,
     error,
+    realtimeStatus,
     refetch: fetchOrders,
     updateOrderStatus,
   };

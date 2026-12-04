@@ -62,6 +62,13 @@ export function validatePaystackPublicKey(rawKey: unknown): PaystackConfigResult
   };
 }
 
+export function createCheckoutIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '');
+  }
+  return `chk_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
 /**
  * Build the minimal server-side order creation payload.
  * Only product IDs and quantities are sent; prices and totals are computed on the server.
@@ -70,10 +77,12 @@ export function buildCreateOrderPayload(args: {
   items: Array<{ id: string | number; qty: number }>;
   deliveryAddress: string;
   phoneNumber: string;
+  idempotencyKey?: string;
 }): {
   items: CreateOrderRequestItem[];
   delivery_address: string;
   phone_number: string;
+  idempotency_key?: string;
 } {
   return {
     items: args.items.map((item) => ({
@@ -82,5 +91,6 @@ export function buildCreateOrderPayload(args: {
     })),
     delivery_address: args.deliveryAddress.trim(),
     phone_number: args.phoneNumber.trim(),
+    ...(args.idempotencyKey ? { idempotency_key: args.idempotencyKey } : {}),
   };
 }
